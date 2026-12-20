@@ -6,13 +6,13 @@ publish = false
 
 [dependencies]
 bashkit-plugin = { package = "plugin-bashkit", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-bashkit", rev = "5dc451f6239daeca060602e09f42faa9efed89bc", default-features = false }
-harness-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "e4195f30d2757ff1c4d23f86d8547c3337b6c54e" }
-runvil = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "e4195f30d2757ff1c4d23f86d8547c3337b6c54e" }
-runvil-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "e4195f30d2757ff1c4d23f86d8547c3337b6c54e" }
-runvil-journal = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "e4195f30d2757ff1c4d23f86d8547c3337b6c54e" }
+harness-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "838ba84dbcda3783e92178e14aba185a3f75a2cc" }
+runvil = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "838ba84dbcda3783e92178e14aba185a3f75a2cc" }
+runvil-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "838ba84dbcda3783e92178e14aba185a3f75a2cc" }
+runvil-journal = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "838ba84dbcda3783e92178e14aba185a3f75a2cc" }
 runvil-plugin-sdk = { version = "0.10.0", git = "https://github.com/cppalliance/runvil-plugin-api", rev = "626bd548706a1ab05b4eea5d218a5ad3723642ed" }
 serde_json = "1"
 std-plugin = { package = "plugin-std", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-std", rev = "a0a1e3f7388ad60131d7ed35afff0cc970a25a36", default-features = false }
 tokio = { version = "1", features = ["macros", "rt", "signal", "time"] }
-urls-plugin = { package = "plugin-urls", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-urls", rev = "ac9abc95b2b52ec28ad48067e3ebb9452d6d41f2", default-features = false }
-web-plugin = { package = "plugin-web", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-web", rev = "7a9bf47a4cc121ed7128dde4ea41bd9421b3a89a", default-features = false }
+urls-plugin = { package = "plugin-urls", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-urls", rev = "7d06cff85f7c571589707614628a5b4514842a6d", default-features = false }
+web-plugin = { package = "plugin-web", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-web", rev = "b6ee439227a80ed1f41698d14b566916e2d1433d", default-features = false }
