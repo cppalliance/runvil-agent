@@ -1,12 +1,12 @@
 # Operating `runvil-agent` (Agent Reference)
 
-Load this file when writing, running, debugging, stepping, or replaying Runvil `.md` prompts with `runvil-agent`.
+Load this file when running, debugging, stepping, or replaying Runvil `.md` prompts with `runvil-agent`. For Runvil prompt syntax, Lua APIs, built-in Pack tools, and error semantics, load `LANGUAGE.md`.
 
 ## Mental Model
 
 - A Runvil prompt is a Markdown file whose sections hold prose for the model and Lua blocks for control flow.
 - Every external side effect (`Chat` model round, `ToolCall`, `Timer`, `store.*` operation, and tool VFS operation) passes through the Harness and can be recorded in a local SQLite journal (`.runvil/journal.db` by default).
-- Every prompt starts with an empty in-memory `store` (isolated per `execute` child prompt). The journal captures every `store` and tool VFS operation so `inspect` and `--dump-store` can reconstruct every intermediate file at any point in a run.
+- Every prompt starts with an empty in-memory `store` (isolated per `execute` child prompt). The journal captures every `store` and tool VFS operation so `inspect` and `--dump-store` can reconstruct every intermediate file at any point in a run (tool VFS materialization replays recorded mutating VFS ops onto a fresh memory VFS, so pre-existing untouched `--workdir` files are not included).
 - Concurrent tasks and `tasks.fanout` arms have deterministic dot-separated task IDs: main walk is `0`, its children are `0.0`, `0.1`, `0.2`, nested children are `0.1.0`, `0.1.1`, etc.
 - Debugging is stateless across processes: a breakpoint pauses the run and records the clean cutoff (`paused_at_seq`). `step`, `continue`, and `replay` start a fresh child run that replays earlier records from SQLite (zero LLM or tool re-execution) and switches to live execution at the cutoff.
 
@@ -72,7 +72,7 @@ runvil-agent inspect <RUN_ID> [INSPECT_OPTIONS]
 | Flag | Meaning |
 |---|---|
 | `<PROMPT_FILE>`, `--prompt <PATH>` | Entry Runvil `.md` file. Optional on `replay`/`step`/`continue` (defaults to parent run's prompt). |
-| `--input <TEXT>` | Inline string or JSON object. Plain text maps to the single required/only string field in front matter `args:` (or `text`). Conflicts with `--input-file`. |
+| `--input <TEXT>` | Inline string or JSON object. Valid JSON objects pass directly; any other text (including non-object JSON literals) maps to the sole required field if it is a string, else the sole declared property if it is a string, else (when `required` is empty) the `text` string property or the sole string property, else `text`. Conflicts with `--input-file`. |
 | `--input-file <PATH>` | UTF-8 JSON object file, or `-` to read JSON from stdin. |
 | `-o, --output <PATH>` | Write final prompt output atomically to `PATH` instead of stdout. |
 | `--include-dir <DIR>`, `--prompts-dir <DIR>` | Repeatable directory searched for `prompts:` includes (after prompt dir, before `RUNVIL_INCLUDE_DIRS`). |
@@ -111,12 +111,12 @@ Built-in direct provider prefixes and their API key environment variables:
 
 ### Plugins
 
-Built-in linked packs enabled by default: `runvil/std`, `runvil/web`, `runvil/urls`, `runvil/bash`.
+Built-in linked packs enabled by default: `runvil/std`, `runvil/web`, `runvil/urls`, `runvil/bash`. (`web/search` requires a Gateway resolved with an API key; direct cloud providers and keyless loopback Gateways support `web/fetch` only.)
 
 | Flag | Meaning |
 |---|---|
 | `--plugins-dir <DIR>` | Repeatable directory searched for C-ABI shared-library plugins after the prompt directory. |
-| `--plugin <PATH>` | Repeatable explicit allowlist file. Passing `--plugin` disables default search dirs and built-ins unless also listed. |
+| `--plugin <PATH>` | Repeatable explicit allowlist file. Passing `--plugin` unconditionally disables built-ins and default search dirs (`prompt_dir`, user, system), while still scanning any `--plugins-dir` passed on the CLI. |
 | `--no-user-plugins` | Skip `~/.runvil/plugins`. |
 | `--no-system-plugins` | Skip system Runvil plugins directory. |
 | `--no-default-plugins` | Skip user dir, system dir, and built-in linked plugins. |
@@ -129,14 +129,14 @@ Built-in linked packs enabled by default: `runvil/std`, `runvil/web`, `runvil/ur
 | `--stop-before <SECTION>` | Pause on live `section_started` for `SECTION` before any effect of `SECTION` runs. |
 | `--stop-after <SECTION>` | Pause on live `section_finished` for `SECTION` before the next section's effects run. |
 | `--step-section` | Pause after the first live `section_finished`. Default on `step`. |
-| `--step-effect` | Pause right after the first live non-render effect answer (`Chat`, `ToolCall`, `Timer`, or `Vfs`). Alias `--effect` on `step`. |
+| `--step-effect` | Pause right after the first live non-render, non-dropped effect answer (`Chat`, `ToolCall`, `Timer`, or `Vfs`). Alias `--effect` on `step`. |
 | `--task <TASK_ID>` | Restrict `--stop-before`, `--stop-after`, `--step-section`, `--step-effect`, or `inspect` output to one task ID (e.g. `0` or `0.1`). |
-| `--dump-store <DIR>` | Export all materialized stores (`<DIR>/store/<chain_id>/...`) and tool VFS files (`<DIR>/vfs/...`). Runs on completion, pause, and runtime error. |
-| `--trace [PATH]` | Stream redacted JSONL trace to `PATH`, or stderr if omitted or `-`. Works alongside `--journal` (replayed records are tagged with `"replayed": true`). |
+| `--dump-store <DIR>` | Export all materialized stores (`<DIR>/store/<chain_id>/...`) and tool VFS files (`<DIR>/vfs/...`). Runs on completion, pause, and runtime error (runs silently on runtime error; skipped on `--timeout`/signal exit code `4` and on replay divergence or recorder errors). |
+| `--trace [PATH]` | Stream redacted JSONL trace to `PATH`, or stderr if omitted or `-`. Works alongside `--journal` (replayed records nest `"replayed": true` inside `payload`: `{"replayed": true, "record": ...}`). |
 
 Only one breakpoint flag (`--stop-before`, `--stop-after`, `--step-section`, `--step-effect`) may be set per invocation.
 
-### Replay Cutoffs (`replay` only)
+### Replay Cutoffs (`replay`, `step`, `continue`)
 
 | Flag | Meaning |
 |---|---|
@@ -146,7 +146,7 @@ Only one breakpoint flag (`--stop-before`, `--stop-after`, `--step-section`, `--
 | `--until-task <TASK_ID>` | Filter `--until-before` / `--until-after` to a specific task ID (independent of `--task` for live breakpoints). |
 | `--occurrence <N>` | 1-based occurrence index when a section runs multiple times (default `1`). |
 
-If no `--until-*` flag is given, `replay` defaults to the parent run's `paused_at_seq` (or end of run).
+Only one cutoff flag (`--until-before`, `--until-after`, `--until-record`) may be set per invocation. If omitted, `replay`, `step`, and `continue` default to the parent run's `paused_at_seq` (or end of run).
 
 ### Inspection (`runs`, `inspect`)
 
@@ -154,7 +154,7 @@ If no `--until-*` flag is given, `replay` defaults to the parent run's `paused_a
 |---|---|
 | `runs [--journal <PATH>] [--json]` | List all recorded runs with `run_id`, `status` (`running`, `completed`, `paused`, `canceled`, `failed`), `parent_run_id`, `replayed_records`, `record_count`, `paused_at_seq`, `prompt`, and `model`. Never creates a missing journal file. |
 | `inspect <RUN_ID>` | Default view shows run metadata, section timeline (`[start..end]`, `task`, `section`, `rounds`, `tools`, `store_writes`), and store/VFS file index with byte sizes. |
-| `--events` | Include all recorded `Event` entries (`seq`, `task_id`, `section`, `kind`, payload). |
+| `--events` | Include all recorded `Event` entries (text shows `seq`, `task`, event kind, `section`, and payload preview; `--json` emits `{seq, task_id, task_seq, kind: "event", effect_id, payload}` with event kind and `section` inside `payload`). |
 | `--effects` | Include all recorded `Effect` and `Answer` entries (model calls, tool calls, VFS ops, timers). |
 | `--store` | Include full UTF-8 contents of every reconstructed prompt store file. |
 | `--vfs` | Include full UTF-8 contents of every reconstructed tool VFS file. |
@@ -176,8 +176,8 @@ If no `--until-*` flag is given, `replay` defaults to the parent run's `paused_a
 | Exit Code | Meaning |
 |---|---|
 | `0` | Success (completed run, `--check` passed, breakpoint `paused`, `runs`, or `inspect` succeeded). |
-| `1` | Runtime error (Lua runtime error, tool failure, journal I/O error, replay divergence). |
-| `2` | Usage, parse, schema, or `--check` failure (invalid flags, YAML/Lua compile error, missing include, invalid `args`, unmet `uses:`). |
+| `1` | Runtime error (Lua runtime error, tool failure, `model_required`, runtime `RequirementsUnmet` such as a `--model` absent from the catalog, unmet `models:` role requirement, or `uses: [user]`, journal I/O error, replay divergence). |
+| `2` | Usage, parse, schema, or `--check` failure (invalid flags, invalid `--workdir`, missing journal file `journal.not_found` on `inspect`/`replay`/`step`/`continue`, YAML/Lua compile error, unsupported `runvil:` version, missing include, invalid `args`, parse-time `uses:` failure). |
 | `3` | Gateway or direct provider configuration/auth/transport failure. |
 | `4` | Run canceled by `--timeout`, `SIGINT`, or `SIGTERM`. |
 | `5` | Plugin discovery or load failure. |
@@ -198,6 +198,6 @@ With `--error-format json`, stderr emits one JSON object:
 
 ## Notes for Automated Debugging
 
-- **Keep stdout clean:** Final prompt text goes to stdout; `recorded: run <ID>`, `paused: run <ID> ...`, `dumped: <N> files to <DIR>`, warnings, and errors go to stderr.
+- **Keep stdout clean:** Final prompt text goes to stdout; `recorded: run <ID>`, `paused: run <ID> ...`, `dumped: <N> files to <DIR>` (on `run`/`replay`/`step`/`continue`; `inspect --dump-store` prints `dumped:` in its stdout report), warnings, and errors go to stderr.
 - **Replay divergence:** If you edit a section *before* your `--until-*` cutoff, replay stops immediately with `replay diverged at record <N>` naming what the journal held vs. what the prompt produced. Move the cutoff earlier (before the edited section) and re-run `replay`.
 - **Secrets are redacted everywhere:** Gateway keys, provider API keys, `Authorization` headers, `Bearer` tokens, and common API-key prefixes are scrubbed from stderr diagnostics, `--trace`, `runs`, and `inspect` output.
