@@ -247,6 +247,30 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
                     redactor: redactor.clone(),
                 })?
         } else {
+            if let Some((stale_id, _)) = journal.unfinished().await.map_err(|error| RunFailure {
+                diagnostic: journal_diagnostic("journal.read_failed", &error),
+                redactor: redactor.clone(),
+            })? {
+                match journal
+                    .abandon(
+                        stale_id,
+                        "abandoned unfinished run from a prior interrupted invocation",
+                    )
+                    .await
+                {
+                    Ok(()) => warnings.push(format!(
+                        "abandoned unfinished run {} from a prior interrupted invocation",
+                        stale_id.get()
+                    )),
+                    Err(runvil_journal::JournalError::RunEnded(_)) => {}
+                    Err(error) => {
+                        return Err(RunFailure {
+                            diagnostic: journal_diagnostic("journal.abandon_failed", &error),
+                            redactor: redactor.clone(),
+                        });
+                    }
+                }
+            }
             journal.start(launch)
         };
         if let Some(condition) = stop_condition {
@@ -660,6 +684,15 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
                 };
                 recorder.emit_forced_cancel(reason);
             }
+            let diagnostic = cancel_diagnostic(cause);
+            if !matches!(grace, Ok(Ok(_)))
+                && let (Some(journal), Some(run_id)) = (
+                    journal_handle.as_ref(),
+                    journal_session.as_ref().and_then(Session::run_id),
+                )
+            {
+                let _ = journal.abandon(run_id, diagnostic.message()).await;
+            }
             if grace.is_ok() {
                 let _ = tokio::task::spawn_blocking(move || drop(host)).await;
             } else {
@@ -670,7 +703,7 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
                 .await;
             }
             return Err(RunFailure {
-                diagnostic: cancel_diagnostic(cause),
+                diagnostic,
                 redactor,
             });
         }
@@ -689,10 +722,22 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
         stage: ErrorStage::Runtime,
     };
 
-    let report = report_result.map_err(|error| RunFailure {
-        diagnostic: Diagnostic::from_runvil_error(&error, &runtime_ctx),
-        redactor: redactor.clone(),
-    })?;
+    let report = match report_result {
+        Ok(report) => report,
+        Err(error) => {
+            if let (Some(journal), Some(run_id)) = (
+                journal_handle.as_ref(),
+                journal_session.as_ref().and_then(Session::run_id),
+            ) {
+                let reason = redactor.redact_str(&error.message);
+                let _ = journal.abandon(run_id, &reason).await;
+            }
+            return Err(RunFailure {
+                diagnostic: Diagnostic::from_runvil_error(&error, &runtime_ctx),
+                redactor: redactor.clone(),
+            });
+        }
+    };
 
     let recorded_run_id = journal_session.as_ref().and_then(Session::run_id);
 
@@ -1130,6 +1175,14 @@ pub async fn open_journal(path: &Path) -> Result<Journal, Diagnostic> {
 }
 
 pub fn journal_diagnostic(code: &str, error: &runvil_journal::JournalError) -> Diagnostic {
+    if matches!(error, runvil_journal::JournalError::InUse) {
+        return Diagnostic::new(
+            EXIT_RUNTIME,
+            "journal.in_use",
+            error.to_string(),
+            "Wait for the active `runvil-agent` session using this journal to finish, or pass a separate `--journal <PATH>`.",
+        );
+    }
     Diagnostic::new(
         EXIT_RUNTIME,
         code,

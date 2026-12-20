@@ -109,7 +109,7 @@ Built-in direct provider prefixes and their API key environment variables:
 | `nvidia/<model>` | `NVIDIA_API_KEY` |
 | `stepfun/<model>` | `STEPFUN_API_KEY` |
 
-Direct cloud providers synthesize a single-model catalog entry (`context = 200,000`, `thinking = Never`), except `gemini/<model>` (and `google/<model>`), which advertises `context = 1,048,576`, `max_output = 65,536`, and `thinking = Switchable`.
+Direct cloud providers synthesize a single-model catalog entry (`context = 200,000`, `thinking = Never`), except `gemini/<model>` (and `google/<model>`), which advertises `context = 1,048,576`, `max_output = 65,536`, and `thinking = Switchable`. Both direct and Gateway model/catalog HTTP clients, as well as `web/search`, automatically retry transient pre-stream `429`, `502`, `503` (and `529`), and `504` responses with jittered backoff honoring `Retry-After`, `retry-after-ms`, and JSON `retryDelay` hints (up to `3` model retries `<= 65s` and `2` search retries `<= 10s`; hard/daily/monthly `429` quota lockouts fail fast).
 
 ### Plugins & Web Search
 
@@ -206,5 +206,6 @@ With `--error-format json`, stderr emits one JSON object:
 ## Notes for Automated Debugging
 
 - **Keep stdout clean:** Final prompt text goes to stdout; `recorded: run <ID>`, `paused: run <ID> ...`, `dumped: <N> files to <DIR>` (on `run`/`replay`/`step`/`continue`; `inspect --dump-store` prints `dumped:` in its stdout report), warnings, and errors go to stderr.
-- **Replay divergence:** If you edit a section *before* your `--until-*` cutoff, replay stops immediately with `replay diverged at record <N>` naming what the journal held vs. what the prompt produced. Move the cutoff earlier (before the edited section) and re-run `replay`.
+- **Replay divergence:** If you edit a section *before* your `--until-*` cutoff, replay stops immediately with `replay diverged at record <N>` naming what the journal held vs. what the prompt produced, and marks the forked child run `failed` in `runs` (keeping the parent run intact) so subsequent `run` or `replay` commands proceed immediately. Move the cutoff earlier (before the edited section) and re-run `replay`.
+- **Journal self-healing & forced-cancel cleanup:** Starting a new `run` checks `unfinished()` first and abandons any leftover `running` row from a prior interrupted invocation (printing a warning on stderr, or returning `journal.in_use` if another live `runvil-agent` session holds `<journal>-lck`). Forced `--timeout`/signal aborts and recorder errors also mark the active run `failed` in SQLite so `journal.db` stays usable across interrupted or diverged runs.
 - **Secrets are redacted everywhere:** Gateway keys, Brave Search keys, provider API keys, `Authorization` headers, `Bearer` tokens, and common API-key prefixes are scrubbed from stderr diagnostics, `--trace`, `runs`, and `inspect` output.

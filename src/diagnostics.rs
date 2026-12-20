@@ -87,7 +87,6 @@ impl Diagnostic {
         &self.inner.code
     }
 
-    #[cfg(test)]
     pub fn message(&self) -> &str {
         &self.inner.message
     }

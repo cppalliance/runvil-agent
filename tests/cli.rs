@@ -7,7 +7,12 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
+use harness_client::TokioTimer;
+use runvil::harness::OfflineBroker;
+use runvil::{Harness, Host};
+use runvil_journal::{Journal, Launch};
 use serde_json::{Value, json};
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -842,6 +847,366 @@ fn keyless_loopback_gateway_supports_web_search_in_models_loop() {
     assert_eq!(server.search_count(), 1);
 
     server.stop();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn diverged_replay_marks_child_failed_and_allows_immediate_subsequent_run() {
+    let dir = temp_dir("diverged-replay");
+    let journal = dir.join("runs.db");
+    let prompt = dir.join("pipe.md");
+
+    fs::write(
+        &prompt,
+        "---\nname: pipe\ndescription: Two-step pipeline\nrunvil: 0\n---\n\n\
+         ## Step1\n\n```lua\nstore.write('s1.md', 'orig-1')\n```\n\n\
+         ## Step2\n\n```lua\nstore.write('s2.md', 'orig-2')\nreturn store.read('s1.md') .. '+' .. store.read('s2.md')\n```\n",
+    )
+    .unwrap();
+
+    let run1 = bin()
+        .arg(&prompt)
+        .arg("--offline")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let stderr1 = String::from_utf8(run1.stderr).unwrap();
+    assert_eq!(run1.status.code(), Some(0), "{stderr1}");
+    assert_eq!(String::from_utf8(run1.stdout).unwrap(), "orig-1+orig-2\n");
+    assert!(stderr1.contains("recorded: run 1"), "{stderr1}");
+
+    // Edit Step1 before the --until-after Step1 cutoff so replay diverges.
+    fs::write(
+        &prompt,
+        "---\nname: pipe\ndescription: Two-step pipeline\nrunvil: 0\n---\n\n\
+         ## Step1\n\n```lua\nstore.write('s1.md', 'edited-1')\n```\n\n\
+         ## Step2\n\n```lua\nstore.write('s2.md', 'orig-2')\nreturn store.read('s1.md') .. '+' .. store.read('s2.md')\n```\n",
+    )
+    .unwrap();
+
+    let diverged = bin()
+        .arg("replay")
+        .arg("1")
+        .arg("--until-after")
+        .arg("Step1")
+        .arg("--offline")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let div_stderr = String::from_utf8(diverged.stderr).unwrap();
+    assert_eq!(diverged.status.code(), Some(1), "{div_stderr}");
+    assert!(
+        div_stderr.contains("replay diverged at record"),
+        "{div_stderr}"
+    );
+
+    let runs_after_div = bin()
+        .arg("runs")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(runs_after_div.status.code(), Some(0));
+    let listed =
+        serde_json::from_str::<Value>(&String::from_utf8(runs_after_div.stdout).unwrap()).unwrap();
+    let arr = listed.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["run_id"], json!(1));
+    assert_eq!(arr[0]["status"], json!("completed"));
+    assert_eq!(arr[1]["run_id"], json!(2));
+    assert_eq!(arr[1]["parent_run_id"], json!(1));
+    assert_eq!(arr[1]["status"], json!("failed"));
+    assert!(arr[1]["ended_at_ms"].is_i64());
+    assert!(
+        arr[1]["result"]
+            .as_str()
+            .unwrap()
+            .contains("replay diverged"),
+        "{}",
+        arr[1]
+    );
+
+    // An immediate fresh `run` on the same `--journal` succeeds cleanly.
+    let run3 = bin()
+        .arg(&prompt)
+        .arg("--offline")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let stderr3 = String::from_utf8(run3.stderr).unwrap();
+    assert_eq!(run3.status.code(), Some(0), "{stderr3}");
+    assert_eq!(String::from_utf8(run3.stdout).unwrap(), "edited-1+orig-2\n");
+    assert!(!stderr3.contains("warning:"), "{stderr3}");
+    assert!(stderr3.contains("recorded: run 3"), "{stderr3}");
+
+    let runs_final = bin()
+        .arg("runs")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(runs_final.status.code(), Some(0));
+    let final_arr = serde_json::from_str::<Value>(&String::from_utf8(runs_final.stdout).unwrap())
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(final_arr.len(), 3);
+    assert_eq!(final_arr[2]["run_id"], json!(3));
+    assert_eq!(final_arr[2]["status"], json!("completed"));
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stale_unfinished_run_and_forced_timeout_keep_journal_ready_while_live_lock_surfaces_in_use() {
+    let dir = temp_dir("journal-self-heal");
+    let journal = dir.join("heal.db");
+    let ok_prompt = dir.join("ok.md");
+    let slow_prompt = dir.join("slow.md");
+
+    fs::write(
+        &ok_prompt,
+        "---\nname: ok\ndescription: Quick offline prompt\nrunvil: 0\n---\n\n## Run\n\n```lua\nreturn 'recovered-ok'\n```\n",
+    )
+    .unwrap();
+    fs::write(
+        &slow_prompt,
+        "---\nname: slow\ndescription: Forced timeout prompt\nrunvil: 0\nuses: [bash]\n---\n\n## Run\n\n```lua\nreturn tools.call('bash/shell', { command = 'sleep 5' })\n```\n",
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let opened = Journal::open(&journal).await.unwrap();
+        let session = opened.start(Launch {
+            prompt: String::from("park.md"),
+            args: String::from("{}"),
+            model: None,
+        });
+        let finder: Arc<dyn runvil::PromptFinder> = Arc::new(|_: &str| {
+            Ok(String::from(
+                "---\nname: park\ndescription: Park\nrunvil: 0\n---\n\n## Wait\n\n```lua\nreturn tasks.receive()\n```\n",
+            ))
+        });
+        let setup = session
+            .setup(Arc::new(OfflineBroker), Arc::new(TokioTimer))
+            .unwrap();
+        let host = Host::builder(finder).build();
+        let parsed = host.parse("park.md").unwrap();
+        let harness = Harness::new(host, parsed, setup);
+        session.bind_control(harness.control()).unwrap();
+        let mut run_future = Box::pin(harness.run());
+
+        tokio::select! {
+            _ = &mut run_future => panic!("parked prompt should stay parked on tasks.receive()"),
+            () = async {
+                while session.run_id().is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+
+        // Active live session still holds `<journal>-lck`, so concurrent `run` surfaces `journal.in_use`.
+        let contended = bin()
+            .arg(&ok_prompt)
+            .arg("--offline")
+            .arg("--journal")
+            .arg(&journal)
+            .arg("--no-user-plugins")
+            .arg("--no-system-plugins")
+            .arg("--error-format")
+            .arg("json")
+            .output()
+            .unwrap();
+        assert_eq!(contended.status.code(), Some(1));
+        let contended_diag =
+            serde_json::from_str::<Value>(&String::from_utf8(contended.stderr).unwrap()).unwrap();
+        assert_eq!(contended_diag["code"], json!("journal.in_use"));
+        assert!(
+            contended_diag["message"]
+                .as_str()
+                .unwrap()
+                .contains("another session writes to this journal"),
+            "{contended_diag}"
+        );
+
+        // Dropping `run_future` releases `<journal>-lck` while keeping run 1 in `running` state.
+        drop(run_future);
+    });
+    drop(rt);
+
+    let stale_runs = bin()
+        .arg("runs")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(stale_runs.status.code(), Some(0));
+    let stale_arr = serde_json::from_str::<Value>(&String::from_utf8(stale_runs.stdout).unwrap())
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(stale_arr.len(), 1);
+    assert_eq!(stale_arr[0]["status"], json!("running"));
+
+    // Next `run` abandons stale run 1 with a stderr warning and records run 2 cleanly.
+    let healed = bin()
+        .arg(&ok_prompt)
+        .arg("--offline")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let healed_err = String::from_utf8(healed.stderr).unwrap();
+    assert_eq!(healed.status.code(), Some(0), "{healed_err}");
+    assert_eq!(String::from_utf8(healed.stdout).unwrap(), "recovered-ok\n");
+    assert!(
+        healed_err
+            .contains("warning: abandoned unfinished run 1 from a prior interrupted invocation"),
+        "{healed_err}"
+    );
+    assert!(healed_err.contains("recorded: run 2"), "{healed_err}");
+
+    // Forced `--timeout` on `--journal` marks run 3 ended so run 4 starts cleanly.
+    let timed_out = bin()
+        .arg(&slow_prompt)
+        .arg("--offline")
+        .arg("--timeout")
+        .arg("1")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .arg("--error-format")
+        .arg("json")
+        .output()
+        .unwrap();
+    assert_eq!(timed_out.status.code(), Some(4));
+    let timeout_diag =
+        serde_json::from_str::<Value>(&String::from_utf8(timed_out.stderr).unwrap()).unwrap();
+    assert_eq!(timeout_diag["code"], json!("run.timeout"));
+
+    let run4 = bin()
+        .arg(&ok_prompt)
+        .arg("--offline")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let run4_err = String::from_utf8(run4.stderr).unwrap();
+    assert_eq!(run4.status.code(), Some(0), "{run4_err}");
+    assert!(!run4_err.contains("warning:"), "{run4_err}");
+    assert!(run4_err.contains("recorded: run 4"), "{run4_err}");
+
+    let final_runs = bin()
+        .arg("runs")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let final_arr = serde_json::from_str::<Value>(&String::from_utf8(final_runs.stdout).unwrap())
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(final_arr.len(), 4);
+    assert_eq!(final_arr[0]["status"], json!("failed"));
+    assert_eq!(final_arr[1]["status"], json!("completed"));
+    assert!(matches!(
+        final_arr[2]["status"].as_str(),
+        Some("failed" | "canceled")
+    ));
+    assert!(final_arr[2]["ended_at_ms"].is_i64());
+    assert_eq!(final_arr[3]["status"], json!("completed"));
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn offline_prompt_uses_urls_canonical_and_dedup() {
+    let dir = temp_dir("urls-canonical-dedup");
+    let prompt = dir.join("urls_ops.md");
+
+    fs::write(
+        &prompt,
+        concat!(
+            "---\n",
+            "name: urls_ops\n",
+            "description: Exercise urls.canonical and urls.dedup in offline mode\n",
+            "runvil: 0\n",
+            "uses: [urls]\n",
+            "---\n\n",
+            "## Run\n\n",
+            "```lua\n",
+            "local c1 = assert(urls.canonical('HTTPS://ExAmPlE.com:443/a/b/../c?utm_source=news&fbclid=1&keep=yes&mc_eid=9#frag'))\n",
+            "assert(c1 == 'https://example.com/a/c?keep=yes', c1)\n",
+            "local c2 = assert(urls.canonical('http://EXAMPLE.COM:80#top'))\n",
+            "assert(c2 == 'http://example.com/', c2)\n",
+            "local bad, bad_err = urls.canonical('http://[::1')\n",
+            "assert(bad == nil and type(bad_err) == 'string')\n",
+            "\n",
+            "local d1 = assert(urls.dedup({\n",
+            "  'https://Example.com',\n",
+            "  'https://example.com:443/?utm_medium=cpc&srsltid=2#sec',\n",
+            "  'https://example.com/docs?id=1&gclid=abc',\n",
+            "  'http://example.com:8080/docs?id=1',\n",
+            "}))\n",
+            "local d2 = assert(urls.dedup({\n",
+            "  'https://Example.com/#a',\n",
+            "  'https://example.com/#a',\n",
+            "  'https://example.com/#b',\n",
+            "}, false))\n",
+            "local d3 = assert(urls.dedup({\n",
+            "  'https://example.com',\n",
+            "  'http://[::1',\n",
+            "  'https://EXAMPLE.com/',\n",
+            "}, { canonicalize = true, drop_invalid = true }))\n",
+            "local d_bad, d_err = urls.dedup({ 'https://example.com', 'http://[::1' }, { canonicalize = true, drop_invalid = false })\n",
+            "assert(d_bad == nil and d_err:find('index 2', 1, true) ~= nil, tostring(d_err))\n",
+            "return table.concat(d1, ',') .. '|' .. table.concat(d2, ',') .. '|' .. table.concat(d3, ',')\n",
+            "```\n",
+        ),
+    )
+    .unwrap();
+
+    let out = bin()
+        .arg(&prompt)
+        .arg("--offline")
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "https://example.com/,https://example.com/docs?id=1,http://example.com:8080/docs?id=1|https://example.com/#a,https://example.com/#b|https://example.com/\n"
+    );
+
     fs::remove_dir_all(dir).unwrap();
 }
 
