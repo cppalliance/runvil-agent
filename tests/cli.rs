@@ -1,9 +1,12 @@
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
 
 use serde_json::{Value, json};
 
@@ -341,6 +344,477 @@ fn timeout_cancels_run_flushes_trace_and_exits_with_code_4() {
     );
 
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn end_to_end_pipeline_stop_inspect_edit_and_prefix_replay_with_zero_llm_reexecution() {
+    let dir = temp_dir("e2e-replay");
+    let journal = dir.join("runs.db");
+    let snap1 = dir.join("snap1");
+    let snap2 = dir.join("snap2");
+    let prompt = dir.join("pipeline.md");
+
+    let initial_prompt = "\
+---
+name: pipeline
+description: Four-step LLM pipeline
+runvil: 0
+---
+
+## Step1
+
+```lua
+local r1 = models.infer('p1')
+store.write('stage1.md', r1)
+var.r1 = r1
+```
+
+## Step2
+
+```lua
+local r2 = models.infer('p2:' .. var.r1)
+store.write('stage2.md', r2)
+var.r2 = r2
+```
+
+## Step3
+
+```lua
+local r3 = models.infer('p3-old:' .. var.r2)
+store.write('stage3.md', r3)
+var.r3 = r3
+```
+
+## Step4
+
+```lua
+local r4 = models.infer('p4:' .. var.r3)
+store.write('stage4.md', r4)
+return store.read('stage1.md') .. '|' .. store.read('stage2.md') .. '|' .. store.read('stage3.md') .. '|' .. r4
+```
+";
+    fs::write(&prompt, initial_prompt).unwrap();
+
+    let server = MockGateway::start();
+
+    // Phase 1: run through Step3 and pause before Step4, dumping store files.
+    let run1 = bin()
+        .arg(&prompt)
+        .arg("--gateway-url")
+        .arg(server.base_url())
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--stop-after")
+        .arg("Step3")
+        .arg("--dump-store")
+        .arg(&snap1)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let stderr1 = String::from_utf8(run1.stderr).unwrap();
+    assert_eq!(run1.status.code(), Some(0), "{stderr1}");
+    assert!(stderr1.contains("paused: run 1"), "{stderr1}");
+    assert!(stderr1.contains("Step3"), "{stderr1}");
+    assert_eq!(server.chat_count(), 3);
+    assert_eq!(
+        fs::read_to_string(snap1.join("store/0/stage1.md")).unwrap(),
+        "llm-1:p1"
+    );
+    assert_eq!(
+        fs::read_to_string(snap1.join("store/0/stage2.md")).unwrap(),
+        "llm-2:p2:llm-1:p1"
+    );
+    assert_eq!(
+        fs::read_to_string(snap1.join("store/0/stage3.md")).unwrap(),
+        "llm-3:p3-old:llm-2:p2:llm-1:p1"
+    );
+    assert!(!snap1.join("store/0/stage4.md").exists());
+
+    // Phase 2: inspect run 1 in JSON mode with timeline, events, effects, and store contents.
+    let inspected = bin()
+        .arg("inspect")
+        .arg("1")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--events")
+        .arg("--effects")
+        .arg("--store")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(inspected.status.code(), Some(0));
+    let info =
+        serde_json::from_str::<Value>(&String::from_utf8(inspected.stdout).unwrap()).unwrap();
+    assert_eq!(info["run"]["status"], json!("paused"));
+    assert_eq!(info["stores"]["0"]["stage1.md"]["text"], json!("llm-1:p1"));
+    assert!(!info["events"].as_array().unwrap().is_empty());
+    assert!(!info["effects"].as_array().unwrap().is_empty());
+
+    // Phase 3: edit Step3 on disk and reset the HTTP server counter.
+    let edited_prompt = initial_prompt.replace("p3-old:", "p3-FIXED:");
+    fs::write(&prompt, edited_prompt).unwrap();
+    server.reset_chat_count();
+
+    // Phase 4: replay run 1 through Step2 (zero LLM calls for Steps 1 & 2) and run edited Step3 + Step4 live.
+    let run2 = bin()
+        .arg("replay")
+        .arg("1")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--until-after")
+        .arg("Step2")
+        .arg("--gateway-url")
+        .arg(server.base_url())
+        .arg("--dump-store")
+        .arg(&snap2)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let stdout2 = String::from_utf8(run2.stdout).unwrap();
+    let stderr2 = String::from_utf8(run2.stderr).unwrap();
+    assert_eq!(run2.status.code(), Some(0), "{stderr2}");
+    // Only Step3 (edited) and Step4 hit the live mock gateway (2 calls, not 4!).
+    assert_eq!(server.chat_count(), 2);
+    assert_eq!(
+        stdout2.trim(),
+        "llm-1:p1|llm-2:p2:llm-1:p1|llm-1:p3-FIXED:llm-2:p2:llm-1:p1|llm-2:p4:llm-1:p3-FIXED:llm-2:p2:llm-1:p1"
+    );
+    assert_eq!(
+        fs::read_to_string(snap2.join("store/0/stage3.md")).unwrap(),
+        "llm-1:p3-FIXED:llm-2:p2:llm-1:p1"
+    );
+    assert!(snap2.join("store/0/stage4.md").exists());
+
+    // Phase 5: list runs in JSON mode.
+    let runs = bin()
+        .arg("runs")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(runs.status.code(), Some(0));
+    let listed = serde_json::from_str::<Value>(&String::from_utf8(runs.stdout).unwrap()).unwrap();
+    let arr = listed.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["status"], json!("paused"));
+    assert_eq!(arr[1]["status"], json!("completed"));
+    assert_eq!(arr[1]["parent_run_id"], json!(1));
+    assert!(arr[1]["replayed_records"].as_u64().unwrap() > 0);
+
+    server.stop();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn end_to_end_step_and_continue_loop_across_processes() {
+    let dir = temp_dir("e2e-step");
+    let journal = dir.join("step.db");
+    let snap = dir.join("snap");
+    let prompt = dir.join("steps.md");
+
+    fs::write(
+        &prompt,
+        "---\nname: steps\ndescription: Multi-step offline with bash plugin\nrunvil: 0\nuses: [bash]\n---\n\n\
+         ## Step1\n\n```lua\nlocal a = tools.call('bash/shell', { command = 'printf one' })\nstore.write('a.md', a)\nvar.a = a\n```\n\n\
+         ## Step2\n\n```lua\nlocal b = tools.call('bash/shell', { command = 'printf two' })\nstore.write('b.md', var.a .. '+' .. b)\nvar.b = store.read('b.md')\n```\n\n\
+         ## Step3\n\n```lua\nstore.write('c.md', var.b .. '+three')\nreturn store.read('c.md')\n```\n",
+    )
+    .unwrap();
+
+    // Run 1: step first section only.
+    let s1 = bin()
+        .arg("run")
+        .arg(&prompt)
+        .arg("--offline")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--step-section")
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let e1 = String::from_utf8(s1.stderr).unwrap();
+    assert_eq!(s1.status.code(), Some(0), "{e1}");
+    assert!(e1.contains("paused: run 1"), "{e1}");
+    assert!(e1.contains("Step1"), "{e1}");
+
+    // Run 2: step one more section (Step2).
+    let s2 = bin()
+        .arg("step")
+        .arg("1")
+        .arg("--offline")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let e2 = String::from_utf8(s2.stderr).unwrap();
+    assert_eq!(s2.status.code(), Some(0), "{e2}");
+    assert!(e2.contains("paused: run 2 (parent 1"), "{e2}");
+    assert!(e2.contains("Step2"), "{e2}");
+
+    // Run 3: continue to completion and dump store.
+    let s3 = bin()
+        .arg("continue")
+        .arg("2")
+        .arg("--offline")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--dump-store")
+        .arg(&snap)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let out3 = String::from_utf8(s3.stdout).unwrap();
+    let e3 = String::from_utf8(s3.stderr).unwrap();
+    assert_eq!(s3.status.code(), Some(0), "{e3}");
+    assert!(out3.contains("one"), "{out3}");
+    assert!(out3.contains("two"), "{out3}");
+    assert!(out3.contains("three"), "{out3}");
+    assert!(snap.join("store/0/a.md").exists());
+    assert!(snap.join("store/0/b.md").exists());
+    assert!(snap.join("store/0/c.md").exists());
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn end_to_end_fanout_task_breakpoint_and_time_travel_inspect() {
+    let dir = temp_dir("e2e-fanout");
+    let journal = dir.join("fanout.db");
+    let prompt = dir.join("fan.md");
+
+    fs::write(
+        &prompt,
+        "---\nname: fan\ndescription: Fanout breakpoint\nrunvil: 0\n---\n\n\
+         ## Main\n\n```lua\nstore.write('before.md', 'ready')\nlocal res = tasks.fanout('../Worker', { 'x', 'y', 'z' })\nreturn tostring(#res)\n```\n\n\
+         ## Worker\n\n```lua\nstore.write('item_' .. tostring(sys.index) .. '.md', item)\nreturn item\n```\n",
+    )
+    .unwrap();
+
+    let paused = bin()
+        .arg(&prompt)
+        .arg("--offline")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--stop-before")
+        .arg("Worker")
+        .arg("--task")
+        .arg("0.1")
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(paused.stderr).unwrap();
+    assert_eq!(paused.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("paused: run 1"), "{stderr}");
+    assert!(stderr.contains("0.1"), "{stderr}");
+
+    // Inspect filtered strictly to task 0.1.
+    let task_view = bin()
+        .arg("inspect")
+        .arg("1")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--task")
+        .arg("0.1")
+        .arg("--events")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(task_view.status.code(), Some(0));
+    let parsed =
+        serde_json::from_str::<Value>(&String::from_utf8(task_view.stdout).unwrap()).unwrap();
+    let events = parsed["events"].as_array().unwrap();
+    assert!(!events.is_empty());
+    assert!(events.iter().all(|ev| ev["task_id"] == json!("0.1")));
+
+    // Time-travel inspect at record 1 (before before.md was written) has empty store.
+    let early = bin()
+        .arg("inspect")
+        .arg("1")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--at")
+        .arg("1")
+        .arg("--store")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(early.status.code(), Some(0));
+    let early_json =
+        serde_json::from_str::<Value>(&String::from_utf8(early.stdout).unwrap()).unwrap();
+    assert!(early_json["stores"].as_object().unwrap().is_empty());
+
+    // Text inspect also succeeds cleanly.
+    let text_view = bin()
+        .arg("inspect")
+        .arg("1")
+        .arg("--journal")
+        .arg(&journal)
+        .output()
+        .unwrap();
+    assert_eq!(text_view.status.code(), Some(0));
+    let text = String::from_utf8(text_view.stdout).unwrap();
+    assert!(text.contains("run 1 [paused]"), "{text}");
+    assert!(text.contains("before.md"), "{text}");
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+struct MockGateway {
+    addr: std::net::SocketAddr,
+    chats: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockGateway {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let chats = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let chats_bg = Arc::clone(&chats);
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Ok(stream) = stream {
+                    handle_mock_http(stream, &chats_bg);
+                }
+            }
+        });
+
+        Self {
+            addr,
+            chats,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}/v1", self.addr)
+    }
+
+    fn chat_count(&self) -> usize {
+        self.chats.load(Ordering::SeqCst)
+    }
+
+    fn reset_chat_count(&self) {
+        self.chats.store(0, Ordering::SeqCst);
+    }
+
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn handle_mock_http(mut stream: TcpStream, chats: &AtomicUsize) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let Ok(n) = stream.read(&mut chunk) else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+
+    let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let first_line = header_str.lines().next().unwrap_or("");
+    let content_length = header_str
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+
+    while buf.len() < header_end + content_length {
+        let Ok(n) = stream.read(&mut chunk) else {
+            return;
+        };
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let body = &buf[header_end..buf.len().min(header_end + content_length)];
+
+    if first_line.starts_with("GET /v1/models") {
+        let json_body = json!({
+            "object": "list",
+            "data": [{
+                "id": "mock-model",
+                "object": "model",
+                "kind": "chat",
+                "description": "Mock model",
+                "context": 32768,
+                "thinking": "never"
+            }]
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            json_body.len(),
+            json_body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    if first_line.starts_with("POST /v1/chat/completions") {
+        let call_num = chats.fetch_add(1, Ordering::SeqCst) + 1;
+        let req_json = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+        let user_msg = req_json["messages"]
+            .as_array()
+            .and_then(|msgs| msgs.last())
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        let reply = format!("llm-{call_num}:{user_msg}");
+        let chunk1 = json!({
+            "model": "mock-model",
+            "choices": [{ "index": 0, "delta": { "content": reply }, "finish_reason": null }]
+        });
+        let chunk2 = json!({
+            "model": "mock-model",
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+        });
+        let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n");
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    let _ = stream
+        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
 }
 
 fn bin() -> Command {

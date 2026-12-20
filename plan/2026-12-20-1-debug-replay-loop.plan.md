@@ -1,6 +1,6 @@
 ---
 name: Runvil Agent Debug, Replay, and Store Audit Loop
-status: in_progress
+status: completed
 ---
 
 # Runvil Agent Debug, Replay, and Store Audit Loop (`runvil-agent`)
@@ -51,7 +51,7 @@ cargo test --locked --all-targets --all-features
 - [x] **Step 2 (`current_thread` runtime + `runvil-journal` dependency)**: Switch `tokio` from `rt-multi-thread` to `rt` (`#[tokio::main(flavor = "current_thread")]`) and wire `runvil-journal` from `../runvil-core` into `Cargo.toml`.
 - [x] **Step 3 (Journal recording, breakpoints, and `--dump-store` on `run`)**: Wire `runvil-journal` into `runner.rs` (preserving `--trace` redaction via observer, C-ABI + built-in plugin wrapping via `Session::wrap_packs`, `--journal`, `--stop-before`, `--stop-after`, `--task`, `--step-section`, `--step-effect`, `--dump-store`).
 - [x] **Step 4 (`replay`, `step`, `continue`, `runs`, `inspect` subcommands)**: Extend `cli.rs`, `main.rs`, and add focused `inspect.rs` / `journal.rs` modules implementing the full write -> run-to-step-N -> inspect-trace-and-store -> edit -> replay-prefix-and-continue loop, with both human-readable text and `--json` output.
-- [ ] **Step 5 (End-to-end integration tests)**: Add comprehensive integration tests in `tests/cli.rs` exercising:
+- [x] **Step 5 (End-to-end integration tests)**: Add comprehensive integration tests in `tests/cli.rs` exercising:
   - Multi-step pipeline stopping after step 2, dumping and auditing `store` files, editing step 3, replaying steps 1-2 with zero re-execution (proven via an HTTP mock/counting broker or side-effect counter) and running step 3+ live.
   - Stepping section-by-section (`step`) and continuing (`continue`).
   - Fanout arm breakpoint (`--stop-before Worker --task 0.1`).
