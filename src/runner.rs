@@ -808,6 +808,10 @@ fn resolve_direct_provider(
     })
 }
 
+pub fn env_redactor(cli_key: Option<&str>) -> Redactor {
+    initial_redactor(cli_key)
+}
+
 fn initial_redactor(cli_key: Option<&str>) -> Redactor {
     let mut secrets = Vec::new();
     if let Some(key) = cli_key {

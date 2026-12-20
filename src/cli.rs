@@ -1,9 +1,15 @@
 use std::path::PathBuf;
 
 pub const USAGE: &str = "\
-usage: runvil-agent <PROMPT_FILE> [OPTIONS]
+usage:
+  runvil-agent [run] <PROMPT_FILE> [OPTIONS]
+  runvil-agent replay <RUN_ID> [PROMPT_FILE] [--until-before <SEC> | --until-after <SEC> | --until-record <SEQ>] [OPTIONS]
+  runvil-agent step <RUN_ID> [PROMPT_FILE] [--effect] [OPTIONS]
+  runvil-agent continue <RUN_ID> [PROMPT_FILE] [OPTIONS]
+  runvil-agent runs [--journal <PATH>] [--json]
+  runvil-agent inspect <RUN_ID> [--journal <PATH>] [--events] [--effects] [--store] [--vfs] [--dump-store <DIR>] [--at <SEQ>] [--task <ID>] [--json]
 
-options:
+run / replay options:
   --prompt <PATH>          Entry Runvil .md prompt file (alias for <PROMPT_FILE>)
   --input <TEXT>           Short inline text or JSON object input (conflicts with --input-file)
   --input-file <PATH>      UTF-8 JSON input file, or - to read JSON from stdin
@@ -23,20 +29,94 @@ options:
   --gateway-key <KEY>      Gateway bearer key (overrides RUNVIL_GATEWAY_API_KEY)
   --model <NAME>           Model binding (overrides RUNVIL_MODEL); `<provider>/<model>` (for example `anthropic/claude-sonnet-4-5`, `openai/gpt-4o`, `gemini/gemini-2.5-pro`) routes directly with the provider's API key env var unless `--gateway-url` is set
   --timeout <SECONDS>      Hard wall-clock timeout in seconds
-  --journal <PATH>         Record run to SQLite journal at PATH (overrides RUNVIL_JOURNAL)
+  --journal <PATH>         Record or read SQLite journal at PATH (overrides RUNVIL_JOURNAL; default `.runvil/journal.db`)
   --stop-before <SECTION>  Pause before entering SECTION (zero effects in SECTION execute)
   --stop-after <SECTION>   Pause right after SECTION finishes
   --step-section           Pause after the first live section finishes
   --step-effect            Pause after the first live effect answer completes
-  --task <TASK_ID>         Restrict breakpoint or step to one task/fanout arm (for example `0.1`)
+  --task <TASK_ID>         Restrict breakpoint, step, or inspect filter to one task/fanout arm (for example `0.1`)
   --dump-store <DIR>       Materialize prompt stores and tool VFS files into DIR after the run
   --error-format <FMT>     Diagnostic format on stderr: text (default) or json
-  -h, --help               Show this help";
+  -h, --help               Show this help
+
+replay cutoff options:
+  --until-before <SECTION> Replay up to right before SECTION starts, then run live
+  --until-after <SECTION>  Replay through SECTION finishing, then run live
+  --until-record <SEQ>     Replay the first SEQ records (0..SEQ), then run live
+  --until-task <TASK_ID>   Restrict --until-before / --until-after to one task id
+  --occurrence <N>         1-based occurrence index for --until-before / --until-after (default: 1)";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParseOutcome {
     Help,
     Run(Box<CliArgs>),
+    Replay(Box<ReplayArgs>),
+    Runs(RunsArgs),
+    Inspect(InspectArgs),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForkCutoff {
+    PauseOrEnd,
+    Record(usize),
+    BeforeSection {
+        section: String,
+        task_id: Option<String>,
+        occurrence: usize,
+    },
+    AfterSection {
+        section: String,
+        task_id: Option<String>,
+        occurrence: usize,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReplayArgs {
+    pub parent_run_id: i64,
+    pub prompt_override: Option<PathBuf>,
+    pub cutoff: ForkCutoff,
+    pub input: Option<InputArg>,
+    pub output: Option<PathBuf>,
+    pub include_dirs: Vec<PathBuf>,
+    pub plugins: Vec<PluginArg>,
+    pub no_user_plugins: bool,
+    pub no_system_plugins: bool,
+    pub no_default_plugins: bool,
+    pub offline: bool,
+    pub trace: Option<TraceTarget>,
+    pub workdir: Option<PathBuf>,
+    pub gateway_url: Option<String>,
+    pub gateway_key: Option<String>,
+    pub model: Option<String>,
+    pub timeout_secs: Option<u64>,
+    pub journal: Option<PathBuf>,
+    pub stop: Option<StopArg>,
+    pub task_id: Option<String>,
+    pub dump_store: Option<PathBuf>,
+    pub error_format: ErrorFormat,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RunsArgs {
+    pub journal: Option<PathBuf>,
+    pub json: bool,
+    pub error_format: ErrorFormat,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct InspectArgs {
+    pub run_id: i64,
+    pub journal: Option<PathBuf>,
+    pub events: bool,
+    pub effects: bool,
+    pub store: bool,
+    pub vfs: bool,
+    pub dump_store: Option<PathBuf>,
+    pub at: Option<usize>,
+    pub task_id: Option<String>,
+    pub json: bool,
+    pub error_format: ErrorFormat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -111,7 +191,26 @@ where
     S: Into<String>,
 {
     let raw_args = arguments.into_iter().map(Into::into).collect::<Vec<_>>();
-    let hint_format = detect_error_format(&raw_args);
+    match raw_args.first().map(String::as_str) {
+        Some("run") => parse_run(&raw_args[1..]),
+        Some("replay") => parse_replay(&raw_args[1..], ReplayMode::Replay),
+        Some("step") => parse_replay(&raw_args[1..], ReplayMode::Step),
+        Some("continue") => parse_replay(&raw_args[1..], ReplayMode::Continue),
+        Some("runs") => parse_runs(&raw_args[1..]),
+        Some("inspect") => parse_inspect(&raw_args[1..]),
+        _ => parse_run(&raw_args),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplayMode {
+    Replay,
+    Step,
+    Continue,
+}
+
+fn parse_run(raw_args: &[String]) -> Result<ParseOutcome, CliError> {
+    let hint_format = detect_error_format(raw_args);
 
     let mut prompt: Option<PathBuf> = None;
     let mut input_inline: Option<String> = None;
@@ -165,18 +264,15 @@ where
                 return Ok(ParseOutcome::Help);
             }
             "prompt" => {
-                let value =
-                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
                 assign_prompt(&mut prompt, &value, hint_format)?;
             }
             "input" => {
-                let value =
-                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
                 input_inline = Some(value);
             }
             "input-file" => {
-                let value =
-                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
                 if value.is_empty() {
                     return Err(cli_error(
                         String::from("--input-file must not be empty"),
@@ -193,8 +289,7 @@ where
                 });
             }
             "o" | "output" => {
-                let value =
-                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
                 if value.is_empty() {
                     return Err(cli_error(
                         String::from("--output must not be empty"),
@@ -205,8 +300,7 @@ where
                 output = Some(PathBuf::from(value));
             }
             "include-dir" | "prompts-dir" => {
-                let value =
-                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
                 if value.is_empty() {
                     return Err(cli_error(
                         format!("--{flag_name} must not be empty"),
@@ -217,8 +311,7 @@ where
                 include_dirs.push(PathBuf::from(value));
             }
             "plugins-dir" => {
-                let value =
-                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
                 if value.is_empty() {
                     return Err(cli_error(
                         String::from("--plugins-dir must not be empty"),
@@ -229,8 +322,7 @@ where
                 plugins.push(PluginArg::Dir(PathBuf::from(value)));
             }
             "plugin" => {
-                let value =
-                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
                 if value.is_empty() {
                     return Err(cli_error(
                         String::from("--plugin must not be empty"),
@@ -263,15 +355,14 @@ where
             "trace" => {
                 trace = Some(parse_trace_target(
                     inline_value,
-                    &raw_args,
+                    raw_args,
                     &mut index,
                     prompt.is_some(),
                     hint_format,
                 )?);
             }
             "workdir" => {
-                let value =
-                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
                 if value.is_empty() {
                     return Err(cli_error(
                         String::from("--workdir must not be empty"),
@@ -282,8 +373,7 @@ where
                 workdir = Some(PathBuf::from(value));
             }
             "gateway-url" => {
-                let value =
-                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
                 if value.is_empty() {
                     return Err(cli_error(
                         String::from("--gateway-url must not be empty"),
@@ -296,8 +386,7 @@ where
                 gateway_url = Some(value);
             }
             "gateway-key" => {
-                let value =
-                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
                 if value.is_empty() {
                     return Err(cli_error(
                         String::from("--gateway-key must not be empty"),
@@ -310,8 +399,7 @@ where
                 gateway_key = Some(value);
             }
             "model" => {
-                let value =
-                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
                 if value.is_empty() {
                     return Err(cli_error(
                         String::from("--model must not be empty"),
@@ -322,8 +410,7 @@ where
                 model = Some(value);
             }
             "timeout" => {
-                let value =
-                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
                 let seconds = value.parse::<u64>().map_err(|_| {
                     cli_error(
                         format!("invalid --timeout value: {value:?}"),
@@ -345,8 +432,7 @@ where
                 timeout_secs = Some(seconds);
             }
             "journal" => {
-                let value =
-                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
                 if value.is_empty() {
                     return Err(cli_error(
                         String::from("--journal must not be empty"),
@@ -357,8 +443,7 @@ where
                 journal = Some(PathBuf::from(value));
             }
             "stop-before" => {
-                let value =
-                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
                 if value.is_empty() {
                     return Err(cli_error(
                         String::from("--stop-before must not be empty"),
@@ -369,8 +454,7 @@ where
                 assign_stop(&mut stop, StopArg::BeforeSection(value), hint_format)?;
             }
             "stop-after" => {
-                let value =
-                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
                 if value.is_empty() {
                     return Err(cli_error(
                         String::from("--stop-after must not be empty"),
@@ -389,8 +473,7 @@ where
                 assign_stop(&mut stop, StopArg::NextEffect, hint_format)?;
             }
             "task" => {
-                let value =
-                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
                 if value.is_empty() {
                     return Err(cli_error(
                         String::from("--task must not be empty"),
@@ -401,8 +484,7 @@ where
                 task_id = Some(value);
             }
             "dump-store" => {
-                let value =
-                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
                 if value.is_empty() {
                     return Err(cli_error(
                         String::from("--dump-store must not be empty"),
@@ -413,8 +495,7 @@ where
                 dump_store = Some(PathBuf::from(value));
             }
             "error-format" => {
-                let value =
-                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
                 error_format = match value.as_str() {
                     "text" => ErrorFormat::Text,
                     "json" => ErrorFormat::Json,
@@ -485,6 +566,718 @@ where
         dump_store,
         error_format,
     })))
+}
+
+fn parse_replay(raw_args: &[String], mode: ReplayMode) -> Result<ParseOutcome, CliError> {
+    let hint_format = detect_error_format(raw_args);
+    let sub = match mode {
+        ReplayMode::Replay => "replay",
+        ReplayMode::Step => "step",
+        ReplayMode::Continue => "continue",
+    };
+
+    let mut parent_run_id: Option<i64> = None;
+    let mut prompt_override: Option<PathBuf> = None;
+    let mut cutoff_kind: Option<RawCutoff> = None;
+    let mut until_task: Option<String> = None;
+    let mut occurrence: usize = 1;
+    let mut input_inline: Option<String> = None;
+    let mut input_file: Option<InputArg> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut include_dirs = Vec::new();
+    let mut plugins = Vec::new();
+    let mut no_user_plugins = false;
+    let mut no_system_plugins = false;
+    let mut no_default_plugins = false;
+    let mut offline = false;
+    let mut trace: Option<TraceTarget> = None;
+    let mut workdir: Option<PathBuf> = None;
+    let mut gateway_url: Option<String> = None;
+    let mut gateway_key: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut timeout_secs: Option<u64> = None;
+    let mut journal: Option<PathBuf> = None;
+    let mut stop: Option<StopArg> = None;
+    let mut task_id: Option<String> = None;
+    let mut dump_store: Option<PathBuf> = None;
+    let mut error_format = ErrorFormat::Text;
+    let mut positional_only = false;
+
+    let mut index = 0;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        index += 1;
+
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            continue;
+        }
+
+        if positional_only || !arg.starts_with('-') || arg == "-" {
+            if parent_run_id.is_none() {
+                parent_run_id = Some(parse_run_id_arg(arg, sub, hint_format)?);
+            } else {
+                assign_prompt(&mut prompt_override, arg, hint_format)?;
+            }
+            continue;
+        }
+
+        let (flag_name, inline_value) = split_flag(arg, hint_format)?;
+        match flag_name {
+            "h" | "help" => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                return Ok(ParseOutcome::Help);
+            }
+            "prompt" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                assign_prompt(&mut prompt_override, &value, hint_format)?;
+            }
+            "until-before" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--until-before must not be empty"),
+                        String::from("Pass a section heading name after `--until-before`."),
+                        hint_format,
+                    ));
+                }
+                assign_cutoff(
+                    &mut cutoff_kind,
+                    RawCutoff::BeforeSection(value),
+                    hint_format,
+                )?;
+            }
+            "until-after" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--until-after must not be empty"),
+                        String::from("Pass a section heading name after `--until-after`."),
+                        hint_format,
+                    ));
+                }
+                assign_cutoff(
+                    &mut cutoff_kind,
+                    RawCutoff::AfterSection(value),
+                    hint_format,
+                )?;
+            }
+            "until-record" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                let seq = value.parse::<usize>().map_err(|_| {
+                    cli_error(
+                        format!("invalid --until-record value: {value:?}"),
+                        String::from(
+                            "Pass a non-negative integer record offset after `--until-record`.",
+                        ),
+                        hint_format,
+                    )
+                })?;
+                assign_cutoff(&mut cutoff_kind, RawCutoff::Record(seq), hint_format)?;
+            }
+            "until-task" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--until-task must not be empty"),
+                        String::from("Pass a task id such as `0` or `0.1` after `--until-task`."),
+                        hint_format,
+                    ));
+                }
+                until_task = Some(value);
+            }
+            "occurrence" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                let parsed = value.parse::<usize>().map_err(|_| {
+                    cli_error(
+                        format!("invalid --occurrence value: {value:?}"),
+                        String::from("Pass a positive integer occurrence after `--occurrence`."),
+                        hint_format,
+                    )
+                })?;
+                if parsed == 0 {
+                    return Err(cli_error(
+                        String::from("--occurrence must be at least 1"),
+                        String::from("Pass a 1-based occurrence index such as `--occurrence 1`."),
+                        hint_format,
+                    ));
+                }
+                occurrence = parsed;
+            }
+            "effect" if mode == ReplayMode::Step => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                assign_stop(&mut stop, StopArg::NextEffect, hint_format)?;
+            }
+            "input" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                input_inline = Some(value);
+            }
+            "input-file" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--input-file must not be empty"),
+                        String::from("Pass a UTF-8 JSON file path or `-` after `--input-file`."),
+                        hint_format,
+                    ));
+                }
+                input_file = Some(if value == "-" {
+                    InputArg::Stdin
+                } else {
+                    InputArg::File(PathBuf::from(value))
+                });
+            }
+            "o" | "output" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--output must not be empty"),
+                        String::from("Pass a target file path after `-o` / `--output`."),
+                        hint_format,
+                    ));
+                }
+                output = Some(PathBuf::from(value));
+            }
+            "include-dir" | "prompts-dir" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        format!("--{flag_name} must not be empty"),
+                        format!("Pass a directory path after `--{flag_name}`."),
+                        hint_format,
+                    ));
+                }
+                include_dirs.push(PathBuf::from(value));
+            }
+            "plugins-dir" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--plugins-dir must not be empty"),
+                        String::from("Pass a directory path after `--plugins-dir`."),
+                        hint_format,
+                    ));
+                }
+                plugins.push(PluginArg::Dir(PathBuf::from(value)));
+            }
+            "plugin" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--plugin must not be empty"),
+                        String::from("Pass a plugin binary path after `--plugin`."),
+                        hint_format,
+                    ));
+                }
+                plugins.push(PluginArg::File(PathBuf::from(value)));
+            }
+            "no-user-plugins" => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                no_user_plugins = true;
+            }
+            "no-system-plugins" => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                no_system_plugins = true;
+            }
+            "no-default-plugins" => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                no_default_plugins = true;
+            }
+            "offline" => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                offline = true;
+            }
+            "trace" => {
+                trace = Some(parse_trace_target(
+                    inline_value,
+                    raw_args,
+                    &mut index,
+                    parent_run_id.is_some(),
+                    hint_format,
+                )?);
+            }
+            "workdir" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--workdir must not be empty"),
+                        String::from("Pass a directory path after `--workdir`."),
+                        hint_format,
+                    ));
+                }
+                workdir = Some(PathBuf::from(value));
+            }
+            "gateway-url" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--gateway-url must not be empty"),
+                        String::from("Pass a valid http(s) Gateway URL after `--gateway-url`."),
+                        hint_format,
+                    ));
+                }
+                gateway_url = Some(value);
+            }
+            "gateway-key" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--gateway-key must not be empty"),
+                        String::from(
+                            "Pass a non-empty Gateway bearer token after `--gateway-key`.",
+                        ),
+                        hint_format,
+                    ));
+                }
+                gateway_key = Some(value);
+            }
+            "model" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--model must not be empty"),
+                        String::from("Pass a non-empty model identifier after `--model`."),
+                        hint_format,
+                    ));
+                }
+                model = Some(value);
+            }
+            "timeout" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                let seconds = value.parse::<u64>().map_err(|_| {
+                    cli_error(
+                        format!("invalid --timeout value: {value:?}"),
+                        String::from(
+                            "Pass a positive integer number of seconds after `--timeout`.",
+                        ),
+                        hint_format,
+                    )
+                })?;
+                if seconds == 0 {
+                    return Err(cli_error(
+                        String::from("--timeout must be at least 1 second"),
+                        String::from(
+                            "Pass a positive integer number of seconds after `--timeout`.",
+                        ),
+                        hint_format,
+                    ));
+                }
+                timeout_secs = Some(seconds);
+            }
+            "journal" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--journal must not be empty"),
+                        String::from("Pass a SQLite journal file path after `--journal`."),
+                        hint_format,
+                    ));
+                }
+                journal = Some(PathBuf::from(value));
+            }
+            "stop-before" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--stop-before must not be empty"),
+                        String::from("Pass a section heading name after `--stop-before`."),
+                        hint_format,
+                    ));
+                }
+                assign_stop(&mut stop, StopArg::BeforeSection(value), hint_format)?;
+            }
+            "stop-after" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--stop-after must not be empty"),
+                        String::from("Pass a section heading name after `--stop-after`."),
+                        hint_format,
+                    ));
+                }
+                assign_stop(&mut stop, StopArg::AfterSection(value), hint_format)?;
+            }
+            "step-section" => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                assign_stop(&mut stop, StopArg::NextSection, hint_format)?;
+            }
+            "step-effect" => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                assign_stop(&mut stop, StopArg::NextEffect, hint_format)?;
+            }
+            "task" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--task must not be empty"),
+                        String::from("Pass a task id such as `0` or `0.1` after `--task`."),
+                        hint_format,
+                    ));
+                }
+                task_id = Some(value);
+            }
+            "dump-store" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--dump-store must not be empty"),
+                        String::from("Pass an output directory path after `--dump-store`."),
+                        hint_format,
+                    ));
+                }
+                dump_store = Some(PathBuf::from(value));
+            }
+            "error-format" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                error_format = match value.as_str() {
+                    "text" => ErrorFormat::Text,
+                    "json" => ErrorFormat::Json,
+                    _ => {
+                        return Err(cli_error(
+                            format!("invalid --error-format value: {value:?}"),
+                            String::from("Use `--error-format text` or `--error-format json`."),
+                            hint_format,
+                        ));
+                    }
+                };
+            }
+            other => {
+                return Err(cli_error(
+                    format!("unknown flag for `{sub}`: {arg}"),
+                    format!(
+                        "Remove unknown flag `{other}` or run `runvil-agent --help` to see supported options."
+                    ),
+                    hint_format,
+                ));
+            }
+        }
+    }
+
+    let input = match (input_inline, input_file) {
+        (Some(_), Some(_)) => {
+            return Err(cli_error(
+                String::from("--input and --input-file cannot be used together"),
+                String::from("Pass either `--input <TEXT>` or `--input-file <PATH>`."),
+                error_format,
+            ));
+        }
+        (Some(text), None) => Some(InputArg::Inline(text)),
+        (None, Some(file)) => Some(file),
+        (None, None) => None,
+    };
+
+    let Some(parent_run_id) = parent_run_id else {
+        return Err(cli_error(
+            format!("missing required run id for `{sub}`"),
+            format!("Pass a recorded run id: `runvil-agent {sub} <RUN_ID> [OPTIONS]`."),
+            error_format,
+        ));
+    };
+
+    let cutoff = match cutoff_kind {
+        None => ForkCutoff::PauseOrEnd,
+        Some(RawCutoff::Record(seq)) => ForkCutoff::Record(seq),
+        Some(RawCutoff::BeforeSection(section)) => ForkCutoff::BeforeSection {
+            section,
+            task_id: until_task,
+            occurrence,
+        },
+        Some(RawCutoff::AfterSection(section)) => ForkCutoff::AfterSection {
+            section,
+            task_id: until_task,
+            occurrence,
+        },
+    };
+
+    if mode == ReplayMode::Step && stop.is_none() {
+        stop = Some(StopArg::NextSection);
+    }
+
+    Ok(ParseOutcome::Replay(Box::new(ReplayArgs {
+        parent_run_id,
+        prompt_override,
+        cutoff,
+        input,
+        output,
+        include_dirs,
+        plugins,
+        no_user_plugins,
+        no_system_plugins,
+        no_default_plugins,
+        offline,
+        trace,
+        workdir,
+        gateway_url,
+        gateway_key,
+        model,
+        timeout_secs,
+        journal,
+        stop,
+        task_id,
+        dump_store,
+        error_format,
+    })))
+}
+
+fn parse_runs(raw_args: &[String]) -> Result<ParseOutcome, CliError> {
+    let hint_format = detect_error_format(raw_args);
+    let mut journal: Option<PathBuf> = None;
+    let mut json = false;
+    let mut error_format = ErrorFormat::Text;
+
+    let mut index = 0;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        index += 1;
+        if !arg.starts_with('-') || arg == "-" {
+            return Err(cli_error(
+                format!("unexpected positional argument for `runs`: {arg}"),
+                String::from("Run `runvil-agent runs [--journal <PATH>] [--json]`."),
+                hint_format,
+            ));
+        }
+        let (flag_name, inline_value) = split_flag(arg, hint_format)?;
+        match flag_name {
+            "h" | "help" => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                return Ok(ParseOutcome::Help);
+            }
+            "journal" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--journal must not be empty"),
+                        String::from("Pass a SQLite journal file path after `--journal`."),
+                        hint_format,
+                    ));
+                }
+                journal = Some(PathBuf::from(value));
+            }
+            "json" => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                json = true;
+            }
+            "error-format" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                error_format = match value.as_str() {
+                    "text" => ErrorFormat::Text,
+                    "json" => ErrorFormat::Json,
+                    _ => {
+                        return Err(cli_error(
+                            format!("invalid --error-format value: {value:?}"),
+                            String::from("Use `--error-format text` or `--error-format json`."),
+                            hint_format,
+                        ));
+                    }
+                };
+            }
+            other => {
+                return Err(cli_error(
+                    format!("unknown flag for `runs`: {arg}"),
+                    format!(
+                        "Remove unknown flag `{other}` or run `runvil-agent --help` to see supported options."
+                    ),
+                    hint_format,
+                ));
+            }
+        }
+    }
+
+    Ok(ParseOutcome::Runs(RunsArgs {
+        journal,
+        json,
+        error_format,
+    }))
+}
+
+fn parse_inspect(raw_args: &[String]) -> Result<ParseOutcome, CliError> {
+    let hint_format = detect_error_format(raw_args);
+    let mut run_id: Option<i64> = None;
+    let mut journal: Option<PathBuf> = None;
+    let mut events = false;
+    let mut effects = false;
+    let mut store = false;
+    let mut vfs = false;
+    let mut dump_store: Option<PathBuf> = None;
+    let mut at: Option<usize> = None;
+    let mut task_id: Option<String> = None;
+    let mut json = false;
+    let mut error_format = ErrorFormat::Text;
+
+    let mut index = 0;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        index += 1;
+        if !arg.starts_with('-') || arg == "-" {
+            if run_id.is_some() {
+                return Err(cli_error(
+                    format!("unexpected extra positional argument for `inspect`: {arg}"),
+                    String::from("Pass only one `<RUN_ID>` to `runvil-agent inspect`."),
+                    hint_format,
+                ));
+            }
+            run_id = Some(parse_run_id_arg(arg, "inspect", hint_format)?);
+            continue;
+        }
+        let (flag_name, inline_value) = split_flag(arg, hint_format)?;
+        match flag_name {
+            "h" | "help" => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                return Ok(ParseOutcome::Help);
+            }
+            "journal" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--journal must not be empty"),
+                        String::from("Pass a SQLite journal file path after `--journal`."),
+                        hint_format,
+                    ));
+                }
+                journal = Some(PathBuf::from(value));
+            }
+            "events" => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                events = true;
+            }
+            "effects" => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                effects = true;
+            }
+            "store" => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                store = true;
+            }
+            "vfs" => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                vfs = true;
+            }
+            "dump-store" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--dump-store must not be empty"),
+                        String::from("Pass an output directory path after `--dump-store`."),
+                        hint_format,
+                    ));
+                }
+                dump_store = Some(PathBuf::from(value));
+            }
+            "at" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                let seq = value.parse::<usize>().map_err(|_| {
+                    cli_error(
+                        format!("invalid --at value: {value:?}"),
+                        String::from("Pass a non-negative record offset after `--at`."),
+                        hint_format,
+                    )
+                })?;
+                at = Some(seq);
+            }
+            "task" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--task must not be empty"),
+                        String::from("Pass a task id such as `0` or `0.1` after `--task`."),
+                        hint_format,
+                    ));
+                }
+                task_id = Some(value);
+            }
+            "json" => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                json = true;
+            }
+            "error-format" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                error_format = match value.as_str() {
+                    "text" => ErrorFormat::Text,
+                    "json" => ErrorFormat::Json,
+                    _ => {
+                        return Err(cli_error(
+                            format!("invalid --error-format value: {value:?}"),
+                            String::from("Use `--error-format text` or `--error-format json`."),
+                            hint_format,
+                        ));
+                    }
+                };
+            }
+            other => {
+                return Err(cli_error(
+                    format!("unknown flag for `inspect`: {arg}"),
+                    format!(
+                        "Remove unknown flag `{other}` or run `runvil-agent --help` to see supported options."
+                    ),
+                    hint_format,
+                ));
+            }
+        }
+    }
+
+    let Some(run_id) = run_id else {
+        return Err(cli_error(
+            String::from("missing required run id for `inspect`"),
+            String::from("Pass a recorded run id: `runvil-agent inspect <RUN_ID> [OPTIONS]`."),
+            error_format,
+        ));
+    };
+
+    Ok(ParseOutcome::Inspect(InspectArgs {
+        run_id,
+        journal,
+        events,
+        effects,
+        store,
+        vfs,
+        dump_store,
+        at,
+        task_id,
+        json,
+        error_format,
+    }))
+}
+
+enum RawCutoff {
+    BeforeSection(String),
+    AfterSection(String),
+    Record(usize),
+}
+
+fn assign_cutoff(
+    slot: &mut Option<RawCutoff>,
+    next: RawCutoff,
+    error_format: ErrorFormat,
+) -> Result<(), CliError> {
+    if slot.is_some() {
+        return Err(cli_error(
+            String::from(
+                "only one cutoff flag (`--until-before`, `--until-after`, `--until-record`) may be set",
+            ),
+            String::from("Pass at most one `--until-*` flag per replay command."),
+            error_format,
+        ));
+    }
+    *slot = Some(next);
+    Ok(())
+}
+
+fn parse_run_id_arg(raw: &str, sub: &str, error_format: ErrorFormat) -> Result<i64, CliError> {
+    let parsed = raw.parse::<i64>().map_err(|_| {
+        cli_error(
+            format!("invalid run id for `{sub}`: {raw:?}"),
+            format!("Pass a positive integer run id: `runvil-agent {sub} <RUN_ID>`."),
+            error_format,
+        )
+    })?;
+    if parsed <= 0 {
+        return Err(cli_error(
+            format!("run id must be a positive integer, got {parsed}"),
+            String::from("Pass a positive integer run id from `runvil-agent runs`."),
+            error_format,
+        ));
+    }
+    Ok(parsed)
 }
 
 fn assign_stop(
@@ -685,6 +1478,12 @@ fn flag_takes_required_value(name: &str) -> bool {
             | "journal"
             | "stop-before"
             | "stop-after"
+            | "until-before"
+            | "until-after"
+            | "until-record"
+            | "until-task"
+            | "occurrence"
+            | "at"
             | "task"
             | "dump-store"
             | "error-format"
@@ -909,5 +1708,105 @@ mod tests {
     fn parses_help_flags() {
         assert_eq!(parse(["-h"]).unwrap(), ParseOutcome::Help);
         assert_eq!(parse(["--help"]).unwrap(), ParseOutcome::Help);
+    }
+
+    #[test]
+    fn parses_replay_step_continue_runs_and_inspect_subcommands() {
+        let replay = parse([
+            "replay",
+            "3",
+            "pipe.md",
+            "--journal",
+            "j.db",
+            "--until-after",
+            "Step2",
+            "--until-task",
+            "0",
+            "--occurrence",
+            "2",
+            "--stop-before",
+            "Step4",
+            "--task",
+            "0.1",
+            "--dump-store",
+            "snap",
+        ])
+        .unwrap();
+        let ParseOutcome::Replay(args) = replay else {
+            panic!("expected Replay");
+        };
+        assert_eq!(args.parent_run_id, 3);
+        assert_eq!(args.prompt_override, Some(PathBuf::from("pipe.md")));
+        assert_eq!(
+            args.cutoff,
+            ForkCutoff::AfterSection {
+                section: String::from("Step2"),
+                task_id: Some(String::from("0")),
+                occurrence: 2,
+            }
+        );
+        assert_eq!(
+            args.stop,
+            Some(StopArg::BeforeSection(String::from("Step4")))
+        );
+        assert_eq!(args.task_id.as_deref(), Some("0.1"));
+        assert_eq!(args.dump_store, Some(PathBuf::from("snap")));
+
+        let step = parse(["step", "2", "--effect", "--journal", "j.db"]).unwrap();
+        let ParseOutcome::Replay(step_args) = step else {
+            panic!("expected Replay for step");
+        };
+        assert_eq!(step_args.parent_run_id, 2);
+        assert_eq!(step_args.cutoff, ForkCutoff::PauseOrEnd);
+        assert_eq!(step_args.stop, Some(StopArg::NextEffect));
+
+        let cont = parse(["continue", "2", "--journal", "j.db"]).unwrap();
+        let ParseOutcome::Replay(cont_args) = cont else {
+            panic!("expected Replay for continue");
+        };
+        assert_eq!(cont_args.stop, None);
+        assert_eq!(cont_args.cutoff, ForkCutoff::PauseOrEnd);
+
+        let runs = parse(["runs", "--journal", "j.db", "--json"]).unwrap();
+        assert_eq!(
+            runs,
+            ParseOutcome::Runs(RunsArgs {
+                journal: Some(PathBuf::from("j.db")),
+                json: true,
+                error_format: ErrorFormat::Text,
+            })
+        );
+
+        let inspect = parse([
+            "inspect",
+            "1",
+            "--journal",
+            "j.db",
+            "--events",
+            "--effects",
+            "--store",
+            "--at",
+            "12",
+            "--task",
+            "0.1",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(
+            inspect,
+            ParseOutcome::Inspect(InspectArgs {
+                run_id: 1,
+                journal: Some(PathBuf::from("j.db")),
+                events: true,
+                effects: true,
+                store: true,
+                vfs: false,
+                dump_store: None,
+                at: Some(12),
+                task_id: Some(String::from("0.1")),
+                json: true,
+                error_format: ErrorFormat::Text,
+            })
+        );
     }
 }
