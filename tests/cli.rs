@@ -1221,6 +1221,24 @@ fn offline_prompt_uses_urls_canonical_and_dedup() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn shipped_briefer_prompt_passes_static_check() {
+    let prompt = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("prompts")
+        .join("briefer.md");
+    let out = bin()
+        .arg(&prompt)
+        .arg("--check")
+        .arg("--input")
+        .arg("Bloomberg LP")
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+}
+
 struct MockBraveServer {
     addr: std::net::SocketAddr,
     last: Arc<Mutex<(String, String)>>,
