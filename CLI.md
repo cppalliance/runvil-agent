@@ -1,0 +1,203 @@
+# Operating `runvil-agent` (Agent Reference)
+
+Load this file when writing, running, debugging, stepping, or replaying Runvil `.md` prompts with `runvil-agent`.
+
+## Mental Model
+
+- A Runvil prompt is a Markdown file whose sections hold prose for the model and Lua blocks for control flow.
+- Every external side effect (`Chat` model round, `ToolCall`, `Timer`, `store.*` operation, and tool VFS operation) passes through the Harness and can be recorded in a local SQLite journal (`.runvil/journal.db` by default).
+- Every prompt starts with an empty in-memory `store` (isolated per `execute` child prompt). The journal captures every `store` and tool VFS operation so `inspect` and `--dump-store` can reconstruct every intermediate file at any point in a run.
+- Concurrent tasks and `tasks.fanout` arms have deterministic dot-separated task IDs: main walk is `0`, its children are `0.0`, `0.1`, `0.2`, nested children are `0.1.0`, `0.1.1`, etc.
+- Debugging is stateless across processes: a breakpoint pauses the run and records the clean cutoff (`paused_at_seq`). `step`, `continue`, and `replay` start a fresh child run that replays earlier records from SQLite (zero LLM or tool re-execution) and switches to live execution at the cutoff.
+
+## Subcommands
+
+```text
+runvil-agent [run] <PROMPT_FILE> [OPTIONS]
+runvil-agent replay <RUN_ID> [PROMPT_FILE] [CUTOFF] [OPTIONS]
+runvil-agent step <RUN_ID> [PROMPT_FILE] [--effect] [OPTIONS]
+runvil-agent continue <RUN_ID> [PROMPT_FILE] [OPTIONS]
+runvil-agent runs [--journal <PATH>] [--json]
+runvil-agent inspect <RUN_ID> [INSPECT_OPTIONS]
+```
+
+- `run` is optional; bare `runvil-agent <PROMPT_FILE> [OPTIONS]` is identical to `runvil-agent run <PROMPT_FILE> [OPTIONS]`.
+- `replay`, `step`, and `continue` read `<RUN_ID>`'s saved prompt path, arguments, and model from the journal. Pass `[PROMPT_FILE]`, `--input`, `--input-file`, or `--model` only to override them. Each creates a new self-contained child run (`parent_run_id = <RUN_ID>`) and leaves the parent run untouched.
+
+## Recommended AI Prompt-Authoring & Debug Loop
+
+1. **Static check first (offline, instant, zero LLM calls):**
+   ```text
+   runvil-agent <PROMPT_FILE> --check --error-format json
+   ```
+   Checks YAML front matter, markdown heading hierarchy, Lua syntax, `prompts:` includes, `uses:` plugins, and any supplied `--input` / `--input-file` schema.
+
+2. **Run to a breakpoint and dump intermediate `store` + VFS files:**
+   ```text
+   runvil-agent <PROMPT_FILE> --journal .runvil/journal.db --stop-after Step3 --dump-store ./snap
+   ```
+   Runs Steps 1-3 live, stops before Step 4 starts any effect, exits `0`, prints `paused: run 1 - ...` on stderr, and writes every store file to `./snap/store/<chain_id>/...` and tool VFS file to `./snap/vfs/...`.
+
+3. **Audit what happened (timeline, events, effects, store files):**
+   ```text
+   runvil-agent inspect 1 --journal .runvil/journal.db --json
+   runvil-agent inspect 1 --journal .runvil/journal.db --effects --events --json
+   runvil-agent inspect 1 --journal .runvil/journal.db --store
+   ```
+   Read `./snap/store/0/...` directly with file tools or inspect with `--store`, `--vfs`, `--task <TASK_ID>`, and `--at <SEQ>` (time-travel snapshot at any record offset).
+
+4. **Edit the failing section (e.g. `## Step3`) and replay only earlier steps:**
+   ```text
+   runvil-agent replay 1 --journal .runvil/journal.db --until-after Step2 --dump-store ./snap
+   ```
+   Replays Steps 1-2 from SQLite with zero LLM or tool re-execution, rebuilds `var` and `store` identically, and executes edited Step 3 onward live as `run 2`.
+
+5. **Step one section or effect at a time, or continue to the end:**
+   ```text
+   runvil-agent step 1 --journal .runvil/journal.db --dump-store ./snap
+   runvil-agent step 1 --effect --journal .runvil/journal.db
+   runvil-agent continue 2 --journal .runvil/journal.db --dump-store ./snap
+   ```
+
+6. **Debug one concurrent `tasks.fanout` arm:**
+   ```text
+   runvil-agent <PROMPT_FILE> --journal .runvil/journal.db --stop-before Worker --task 0.1 --dump-store ./snap
+   runvil-agent inspect 1 --journal .runvil/journal.db --task 0.1 --events --effects --json
+   ```
+
+## Options Reference
+
+### Prompt, Input, and Output (`run`, `replay`, `step`, `continue`)
+
+| Flag | Meaning |
+|---|---|
+| `<PROMPT_FILE>`, `--prompt <PATH>` | Entry Runvil `.md` file. Optional on `replay`/`step`/`continue` (defaults to parent run's prompt). |
+| `--input <TEXT>` | Inline string or JSON object. Plain text maps to the single required/only string field in front matter `args:` (or `text`). Conflicts with `--input-file`. |
+| `--input-file <PATH>` | UTF-8 JSON object file, or `-` to read JSON from stdin. |
+| `-o, --output <PATH>` | Write final prompt output atomically to `PATH` instead of stdout. |
+| `--include-dir <DIR>`, `--prompts-dir <DIR>` | Repeatable directory searched for `prompts:` includes (after prompt dir, before `RUNVIL_INCLUDE_DIRS`). |
+| `--workdir <DIR>` | Mount real directory `DIR` as `/` for tool calls. Omitted uses an isolated in-memory VFS. `store` is always isolated in memory. |
+| `--check` | (`run` only) Validate prompt, includes, plugins, and input offline, then exit without opening a journal or calling a model. |
+| `--timeout <SECONDS>` | Hard wall-clock timeout in seconds (positive integer; exits with code `4`). |
+| `--error-format <text\|json>` | Diagnostic format on stderr. Use `json` when parsing errors programmatically. |
+
+### Model & Inference Routing
+
+Priority order:
+
+1. `--offline` - uses `OfflineBroker` (zero LLM calls; for model-free prompts).
+2. Direct cloud provider - when `--model <provider>/<model>` (or `RUNVIL_MODEL`) matches a built-in provider and neither `--gateway-url` nor `RUNVIL_GATEWAY_URL` is set.
+3. Explicit Gateway - `--gateway-url <URL>` (or `RUNVIL_GATEWAY_URL`), with `--gateway-key <KEY>` (or `RUNVIL_GATEWAY_API_KEY`; optional for loopback URLs, required for non-loopback).
+4. Local Gateway discovery - reads `<home>/.runvil/run/gateway.json`.
+
+Built-in direct provider prefixes and their API key environment variables:
+
+| Prefix | Env Var |
+|---|---|
+| `anthropic/<model>` | `ANTHROPIC_API_KEY` |
+| `openai/<model>` | `OPENAI_API_KEY` |
+| `gemini/<model>` (alias `google/<model>`) | `GEMINI_API_KEY` |
+| `openrouter/<model>` | `OPENROUTER_API_KEY` |
+| `xai/<model>` | `XAI_API_KEY` |
+| `deepseek/<model>` | `DEEPSEEK_API_KEY` |
+| `groq/<model>` | `GROQ_API_KEY` |
+| `mistral/<model>` | `MISTRAL_API_KEY` |
+| `cohere/<model>` | `COHERE_API_KEY` |
+| `qwen/<model>` | `DASHSCOPE_API_KEY` |
+| `moonshot/<model>` | `MOONSHOT_API_KEY` |
+| `minimax/<model>` | `MINIMAX_API_KEY` |
+| `nvidia/<model>` | `NVIDIA_API_KEY` |
+| `stepfun/<model>` | `STEPFUN_API_KEY` |
+
+### Plugins
+
+Built-in linked packs enabled by default: `runvil/std`, `runvil/web`, `runvil/urls`, `runvil/bash`.
+
+| Flag | Meaning |
+|---|---|
+| `--plugins-dir <DIR>` | Repeatable directory searched for C-ABI shared-library plugins after the prompt directory. |
+| `--plugin <PATH>` | Repeatable explicit allowlist file. Passing `--plugin` disables default search dirs and built-ins unless also listed. |
+| `--no-user-plugins` | Skip `~/.runvil/plugins`. |
+| `--no-system-plugins` | Skip system Runvil plugins directory. |
+| `--no-default-plugins` | Skip user dir, system dir, and built-in linked plugins. |
+
+### Journal, Breakpoints, Stepping, and Store Audit
+
+| Flag | Meaning |
+|---|---|
+| `--journal <PATH>` | SQLite journal path (overrides `RUNVIL_JOURNAL`). Defaults to `.runvil/journal.db` whenever breakpoints, `--dump-store`, `replay`, `step`, `continue`, `runs`, or `inspect` are used. |
+| `--stop-before <SECTION>` | Pause on live `section_started` for `SECTION` before any effect of `SECTION` runs. |
+| `--stop-after <SECTION>` | Pause on live `section_finished` for `SECTION` before the next section's effects run. |
+| `--step-section` | Pause after the first live `section_finished`. Default on `step`. |
+| `--step-effect` | Pause right after the first live non-render effect answer (`Chat`, `ToolCall`, `Timer`, or `Vfs`). Alias `--effect` on `step`. |
+| `--task <TASK_ID>` | Restrict `--stop-before`, `--stop-after`, `--step-section`, `--step-effect`, or `inspect` output to one task ID (e.g. `0` or `0.1`). |
+| `--dump-store <DIR>` | Export all materialized stores (`<DIR>/store/<chain_id>/...`) and tool VFS files (`<DIR>/vfs/...`). Runs on completion, pause, and runtime error. |
+| `--trace [PATH]` | Stream redacted JSONL trace to `PATH`, or stderr if omitted or `-`. Works alongside `--journal` (replayed records are tagged with `"replayed": true`). |
+
+Only one breakpoint flag (`--stop-before`, `--stop-after`, `--step-section`, `--step-effect`) may be set per invocation.
+
+### Replay Cutoffs (`replay` only)
+
+| Flag | Meaning |
+|---|---|
+| `--until-before <SECTION>` | Replay up to right before `SECTION` starts, then cut over to live. |
+| `--until-after <SECTION>` | Replay through `SECTION` finishing, then cut over to live. |
+| `--until-record <SEQ>` | Replay exact records `0..SEQ`, then cut over to live. |
+| `--until-task <TASK_ID>` | Filter `--until-before` / `--until-after` to a specific task ID (independent of `--task` for live breakpoints). |
+| `--occurrence <N>` | 1-based occurrence index when a section runs multiple times (default `1`). |
+
+If no `--until-*` flag is given, `replay` defaults to the parent run's `paused_at_seq` (or end of run).
+
+### Inspection (`runs`, `inspect`)
+
+| Command / Flag | Meaning |
+|---|---|
+| `runs [--journal <PATH>] [--json]` | List all recorded runs with `run_id`, `status` (`running`, `completed`, `paused`, `canceled`, `failed`), `parent_run_id`, `replayed_records`, `record_count`, `paused_at_seq`, `prompt`, and `model`. Never creates a missing journal file. |
+| `inspect <RUN_ID>` | Default view shows run metadata, section timeline (`[start..end]`, `task`, `section`, `rounds`, `tools`, `store_writes`), and store/VFS file index with byte sizes. |
+| `--events` | Include all recorded `Event` entries (`seq`, `task_id`, `section`, `kind`, payload). |
+| `--effects` | Include all recorded `Effect` and `Answer` entries (model calls, tool calls, VFS ops, timers). |
+| `--store` | Include full UTF-8 contents of every reconstructed prompt store file. |
+| `--vfs` | Include full UTF-8 contents of every reconstructed tool VFS file. |
+| `--dump-store <DIR>` | Export materialized store and VFS files at `--at` (or end) to `DIR`. |
+| `--at <SEQ>` | Truncate inspection and store/VFS materialization to records `0..SEQ` (time-travel audit). |
+| `--task <TASK_ID>` | Filter `timeline`, `--events`, and `--effects` to one task ID. |
+| `--json` | Emit one redacted JSON document to stdout. |
+
+## Environment Variables
+
+- `RUNVIL_MODEL` - default `--model`
+- `RUNVIL_GATEWAY_URL` - default `--gateway-url`
+- `RUNVIL_GATEWAY_API_KEY` - default `--gateway-key` (always redacted from diagnostics, traces, and inspect output)
+- `RUNVIL_JOURNAL` - default `--journal`
+- `RUNVIL_INCLUDE_DIRS` - OS path-list of extra prompt include directories (searched after prompt dir and `--include-dir`)
+
+## Exit Codes & Diagnostics
+
+| Exit Code | Meaning |
+|---|---|
+| `0` | Success (completed run, `--check` passed, breakpoint `paused`, `runs`, or `inspect` succeeded). |
+| `1` | Runtime error (Lua runtime error, tool failure, journal I/O error, replay divergence). |
+| `2` | Usage, parse, schema, or `--check` failure (invalid flags, YAML/Lua compile error, missing include, invalid `args`, unmet `uses:`). |
+| `3` | Gateway or direct provider configuration/auth/transport failure. |
+| `4` | Run canceled by `--timeout`, `SIGINT`, or `SIGTERM`. |
+| `5` | Plugin discovery or load failure. |
+
+With `--error-format json`, stderr emits one JSON object:
+
+```json
+{
+  "code": "lua.compile",
+  "file": "pipeline.md",
+  "line": 42,
+  "column": 18,
+  "message": "...",
+  "facts": {},
+  "fix": "..."
+}
+```
+
+## Notes for Automated Debugging
+
+- **Keep stdout clean:** Final prompt text goes to stdout; `recorded: run <ID>`, `paused: run <ID> ...`, `dumped: <N> files to <DIR>`, warnings, and errors go to stderr.
+- **Replay divergence:** If you edit a section *before* your `--until-*` cutoff, replay stops immediately with `replay diverged at record <N>` naming what the journal held vs. what the prompt produced. Move the cutoff earlier (before the edited section) and re-run `replay`.
+- **Secrets are redacted everywhere:** Gateway keys, provider API keys, `Authorization` headers, `Bearer` tokens, and common API-key prefixes are scrubbed from stderr diagnostics, `--trace`, `runs`, and `inspect` output.

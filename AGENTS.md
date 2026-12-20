@@ -2,9 +2,7 @@
 
 Standalone CLI Host for running, checking, recording, replaying, and debugging Runvil prompts on top of `runvil-core`.
 
-## Active Plan
-
-Current work is tracked in `plan/2026-12-20-1-debug-replay-loop.plan.md` (switching to `current_thread`, integrating `runvil-journal`, and building the run/breakpoint/step/replay/inspect/store-audit loop). Read that file first after any context compaction to resume at the next unchecked step.
+- For operating `runvil-agent` (all subcommands, flags, breakpoints, prefix replay, store inspection, exit codes, and debugging workflows), load `CLI.md`.
 
 ## Verification
 
