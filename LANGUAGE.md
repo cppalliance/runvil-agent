@@ -110,7 +110,7 @@ Strips one leading UTF-8 BOM and normalizes `\r\n` and bare `\r` to `\n`. Frontm
 
 ### `models.loop` Dispatch, Steering, Empty Replies, and Compaction
 
-- **Round cap & dispatch:** Effective cap = `prompt.max_tool_iterations or 24`, clamped to `tool_iterations_ceiling` (`1000`); compaction retries and inbox-withdrawn rounds do not count; cap raises `tool_loop_exhausted`. Consecutive catalog calls with `changes_files == false` run in parallel; `changes_files == true`, adhoc, and discovery calls serialize. Catalog tool errors (`err.kind == "tool"`) become nonce-wrapped untrusted tool-result text and keep the loop running (unlike adhoc handler errors, which raise to Lua). Results append atomically in call order; colliding tool-call IDs auto-suffix `_2`, `_3`, ....
+- **Round cap, dispatch & invalid-arg retries:** Effective cap = `prompt.max_tool_iterations or 24`, clamped to `tool_iterations_ceiling` (`1000`); compaction retries and inbox-withdrawn rounds do not count; cap raises `tool_loop_exhausted`. Consecutive catalog calls with `changes_files == false` run in parallel; `changes_files == true`, adhoc, and discovery calls serialize. Catalog tool errors (`err.kind == "tool"`) become nonce-wrapped untrusted tool-result text and keep the loop running; invalid arguments to `tools.adhoc` return a trusted field-level correction message without calling the handler (unlike Lua errors raised *inside* an adhoc handler, which raise directly to Lua). Across both adhoc and catalog tools, `models.loop` tracks consecutive invalid-argument turns per tool (deduplicated to `+1` per round; reset on a valid-only turn for that tool; cap `3` retries); on the 4th consecutive invalid-argument turn for a tool, `models.loop` aborts with `err.kind == "tool"`, `err.code == "tool_invalid_arguments"`, leaving that round uncommitted. Results append atomically in call order; colliding tool-call IDs auto-suffix `_2`, `_3`, ....
 - **Inbox steering & empty replies:** Queued inbox messages **append** as `user` records (with arrival prefix `"This message arrived while you were working:\n\n"` on main chain or `"The task that started you sent this message while you were working:\n\n"` on a task) before sending without counting a round; mid-chat arrivals withdraw the round uncounted; inbox re-checks once after a final reply if under cap. Empty/whitespace reply with `finish_reason == "stop"` after `>= 1` answered tool call in this loop appends `""` assistant record and runs the post-reply inbox check; all other empty replies raise `empty_model_reply` (`empty_reply`, optional `err.finish_reason`). Truncated text (`"length"`) appends normally.
 - **Precheck & compaction:** Output reserve = `min(max_tokens, max_output?)` if `max_tokens` set; else `min(max_output, max(window/4, 8192), 20_000)` if `max_output` set; else `min(window/8, 8192)`; always `<= window/2`. Token count uses chain-persistent `UsageAnchor` exact prefix+reply match (same `ModelId`, subtracting `reasoning_tokens`) + `bytes/4 + 4*msgs` over unanchored text/tool calls (`image_url` = `0` bytes). Compaction preserves leading `system` records and triggers on hard precheck (`count + reserve > context`), proactive soft `near_limit` (`> 85%` usable with rewrite or `>= 512` summarizable tokens), provider `context_overflow`, or `models.compact`. It runs a 3-step deterministic pruning ladder (`meta.compact = "discard"` -> elide older tool-arg strings `>= 1024B` keeping path/id/url/command/name keys and pinned units -> clip older plain-text tool outputs `> 1600B` to 800+400B) stopping without `infer` if sufficiently reduced, else summarizes pre-tail turns (keeping recent batches - `2` on `<= 32,768` windows, `5` on larger/unknown - supporting mid-turn cuts, stripping `<think>`/`<analysis>` blocks; blank raises `empty_model_reply` in `models.compact` and `context_exhausted` in `models.loop`) into `leading_system`, a `user` summary record (`meta = { summary = true }`), pinned records, and kept tail. `models.loop` requires strict token reduction (`< before`) and retries once; persistent overflow restores snapshot (keeping inbox arrivals) and raises `context_exhausted` (`err.reason = "precheck" | "provider"`).
 
@@ -124,8 +124,8 @@ Strips one leading UTF-8 BOM and normalizes `\r\n` and bare `\r` to `\n`. Frontm
 |---|---|---|
 | `tools.offer` | `([target]) -> nil` | Adds to Static Set. 0 args or `{}` is no-op before freeze; explicit `nil` raises. Accepts `pack/tool`, `pack`, Tool/Pack handle, `tools.packs`, or flat array (max `100,000`; all-or-nothing; unavailable Packs raise). Whole-Pack offers expand lazily at freeze (`"adhoc"` includes later adhoc tools; `.tools` snapshots). Raises once frozen, even with 0 args. |
 | `tools.offer_dynamic` | `([target]) -> nil` | Same targets and freeze rule; adds to Dynamic Set. |
-| `tools.adhoc` | `(attrs, handler) -> Tool` | Defines section-local adhoc tool without offering (works after freeze; `attrs` rejects unknown keys). `attrs`: `name` (`^[A-Za-z][A-Za-z0-9_-]{0,63}$`, not `GetDynamicTools`/`CallDynamicTool`, unique by exact name and lowercased `adhoc/<name>`), `description` (string), optional `parameters` (default empty object schema; full JSON Schema with `type = "object"`, OR short map `{ k = "string"\|"integer"\|"number"\|"boolean" }` or positional `{ k = { "string"\|..., "desc"? } }` rejecting extra keys, all required in sorted order). Handler gets decoded JSON args, runs inline (`jump` banned), returns scalar (`nil`/none -> `""`). **Handler errors / non-scalar returns leave round records unappended and raise directly to Lua without rolling back side effects.** |
-| `tools.call` | `(id_or_tool [, args]) -> str \| val` | Direct call to section adhoc or any catalog tool (ignores offers; `args` default `{}`). Bare string without `/` -> `lua_runtime`; `model_only_call` -> `model_only_tool`; unknown/`dynamic/*`/render-only -> `unbound_tool`. Decodes JSON if `structured_output = true` (invalid/untrusted non-listing -> `tool_other`). Bound tool failure -> `err.kind = "tool"`; adhoc errors propagate directly. |
+| `tools.adhoc` | `(attrs, handler) -> Tool` | Defines section-local adhoc tool without offering (works after freeze; `attrs` rejects unknown keys). `attrs`: `name` (`^[A-Za-z][A-Za-z0-9_-]{0,63}$`, not `GetDynamicTools`/`CallDynamicTool`, unique by exact name and lowercased `adhoc/<name>`), `description` (string), optional `parameters` (default empty object schema; full JSON Schema with `type = "object"`, OR short map `{ k = "string"\|"integer"\|"number"\|"boolean" }` or positional `{ k = { "string"\|..., "desc"? } }` rejecting extra keys, all required in sorted order). Engine validates incoming arguments against `parameters` JSON Schema (`type`, `nullable`, `properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, numeric/string/array bounds, `anyOf`/`oneOf`, whole-float `integer` coercion) **before** calling `handler`: invalid `tools.call` raises `tool_invalid_arguments`; invalid model calls (static or via `CallDynamicTool`) skip `handler` and return a trusted correction message (up to `3` consecutive invalid turns per tool before aborting `models.loop`). Valid calls pass decoded JSON args to `handler`, which runs inline (`jump` banned) and returns a scalar (`nil`/none -> `""`). **Lua errors / non-scalar returns from `handler` leave round records unappended and raise directly to Lua without rolling back side effects.** |
+| `tools.call` | `(id_or_tool [, args]) -> str \| val` | Direct call to section adhoc or any catalog tool (ignores offers; `args` default `{}`). Bare string without `/` -> `lua_runtime`; `model_only_call` -> `model_only_tool`; unknown/`dynamic/*`/render-only -> `unbound_tool`. Decodes JSON if `structured_output = true` (invalid/untrusted non-listing -> `tool_other`). Bound tool failures and adhoc schema mismatches -> `err.kind = "tool"` (`tool_invalid_arguments` for invalid adhoc args); Lua errors inside an adhoc handler propagate directly. |
 | `tools.get` | `(id) -> Tool \| nil` | Frozen Tool handle (`id`, `description`, `parameters` [fresh table], `pack`, `model_only_call`) or `nil`. |
 | `tools.packs` | read-only list + helpers | Known Pack handles + `adhoc` in id order (`#`, `[i]`, `pairs`, `ipairs`); `tools.packs.get(name)` -> Pack\|`nil`; `tools.packs.extras()` -> usable non-`uses:` Packs (no `adhoc`). Pack fields: `name`, `required`, `tools` (fresh array in id order). |
 | `tools.stats` | `{ packs, tools, total } \| nil` | `nil` until entry's first dispatched tool call; then read-only counts (new offers and adhoc tools under offered `adhoc` seed immediately). `.tools` holds catalog + adhoc IDs only (`dynamic/*` and render-only count only in `.packs`/`.total`). `packs.dynamic` counts `GetDynamicTools`, `CallDynamicTool` refusals, and direct Dynamic Set calls (`CallDynamicTool` reaching target counts under target). Unknown/unseeded reads raise. |
@@ -437,13 +437,51 @@ return "got:" .. msg
 ```
 ````
 
+- **Structured output via `tools.adhoc` + `models.loop()` (idiomatic Runvil pattern):** Do **not** ask a model to emit a big JSON blob in its text reply and parse it with `json.decode`. Instead, define one or more small typed `tools.adhoc` recording tools and run `models.loop()` so the model emits **one small tool call per item or record** (e.g. `record_finding`, `record_source`, `record_claim`). Providers natively understand tool calls (even smaller models), the Engine validates every call's arguments against `parameters` JSON Schema and asks the model to self-correct on mismatch (up to 3 consecutive invalid turns), and adhoc calls execute serially in order so the handler can safely append into a local table, `var`, or `store`. Reserve plain text replies (`models.infer` or final assistant message) for freeform prose. For domain checks that JSON Schema cannot express (like duplicate IDs or cross-field invariants), return a short error string from the handler so the model can fix the call instead of raising a Lua error.
+
+### Template 5: Structured Extraction via `tools.adhoc` + `models.loop()`
+
+````markdown
+---
+name: extract_claims
+description: Extract structured items incrementally via a typed adhoc tool
+runvil: 0
+---
+
+## Extract
+
+Read the input text and call `record_claim` once for each factual financial statement.
+
+Input: {{ args.text }}
+
+```lua
+local claims = {}
+tools.offer(tools.adhoc({
+  name = "record_claim",
+  description = "Record one financial statement extracted from the text",
+  parameters = {
+    quote = { "string", "Exact sentence from the input" },
+    metric = { "string", "Financial metric referenced (e.g. revenue, debt)" },
+  },
+}, function(a)
+  claims[#claims + 1] = { quote = a.quote, metric = a.metric }
+  return "recorded #" .. #claims
+end))
+
+messages:user(prose)
+models.loop()
+var.claims = claims
+return "extracted " .. #claims .. " claims"
+```
+````
+
 ### Common LLM Authoring Pitfalls
 
 - **Fences & setext:** Exact col-0 ```` ```lua ```` / ```` ``` ```` (no spaces, no `Lua`); put a blank line before `---`/`===` or CommonMark creates a setext H2/H1 heading.
 - **`prose` & fresh VMs:** `prose` holds only pending text immediately above that block (dropped if unread); Lua locals/globals reset each section entry (use `var` or `store`).
 - **Walks & `require` libraries:** Parent walks skip `###` children, but an entered `###` child falls through to sibling `###` sections unless it `return`s; place top-level `require` libraries that return tables after a `return` or under `###`.
 - **Store vs tool VFS & parallel writes:** `store.*` is isolated in memory (new empty `store` per `execute`), separate from `--workdir`/`std/*`/`bash/shell`; parallel arms writing overlapping `store` paths (or a sibling `store.glob` matching a written path or ancestor) trigger uncatchable `determinism` errors - write `out/{{ sys.index }}.txt` and read after join.
-- **Tools & models:** Call `tools.offer*` before round 1 of `models.loop()`; adhoc handler errors during `models.loop()` raise directly to Lua without rolling back side effects; `models.infer`/`loop`/`compact` and 3-arg `tasks.fanout` take a model handle (not a role string); `models.infer` raises `model_failure` (`context_overflow`), not `context_exhausted`.
+- **Structured data vs prose & tools:** Prefer typed `tools.adhoc` recording tools inside `models.loop()` (one call per item) over asking the model for raw JSON + `json.decode`; Engine validates `parameters` JSON Schema automatically and retries up to 3 consecutive invalid turns per tool, while domain checks in a handler should return an error string rather than raising (Lua errors inside a handler abort `models.loop()` without rolling back side effects). Call `tools.offer*` before round 1 of `models.loop()`; `models.infer`/`loop`/`compact` and 3-arg `tasks.fanout` take a model handle (not a role string); `models.infer` raises `model_failure` (`context_overflow`), not `context_exhausted`.
 - **`runvil-agent` quirks:** `--model` binds one model to all 5 roles; direct cloud mode exposes `thinking = Never`; `web/search` needs a keyed Gateway; `urls` global needs `uses: [urls]`; `web/fetch` blocked-scheme/network/HTTP failures, `std/read` >100k-char refusals, and `bash/shell` non-zero exits return `ok = true` text.
 
 
