@@ -53,6 +53,11 @@ async fn main() -> ExitCode {
         gateway_key: cli_args.gateway_key,
         model: cli_args.model,
         timeout_secs: cli_args.timeout_secs,
+        journal: cli_args.journal,
+        stop: cli_args.stop,
+        task_id: cli_args.task_id,
+        dump_store: cli_args.dump_store,
+        replay: None,
     };
 
     match runner::execute(config).await {
@@ -80,7 +85,13 @@ async fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Ok(RunOutcome::Completed { output, warnings }) => {
+        Ok(RunOutcome::Completed {
+            output,
+            run_id,
+            dumped_dir,
+            dumped_files,
+            warnings,
+        }) => {
             for warning in warnings {
                 eprintln!("warning: {warning}");
             }
@@ -95,6 +106,39 @@ async fn main() -> ExitCode {
                 );
                 eprintln!("{}", diag.render(error_format, &Redactor::default()));
                 return ExitCode::from(EXIT_RUNTIME);
+            }
+            if let Some(id) = run_id {
+                eprintln!("recorded: run {}", id.get());
+            }
+            if let Some(dir) = dumped_dir {
+                eprintln!("dumped: {dumped_files} files to {}", dir.display());
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(RunOutcome::Paused {
+            run_id,
+            parent_run_id,
+            replayed_records,
+            hit,
+            dumped_dir,
+            dumped_files,
+            warnings,
+        }) => {
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+            if let Some(parent) = parent_run_id {
+                eprintln!(
+                    "paused: run {} (parent {}, replayed {replayed_records} records) - {}",
+                    run_id.get(),
+                    parent.get(),
+                    hit.reason
+                );
+            } else {
+                eprintln!("paused: run {} - {}", run_id.get(), hit.reason);
+            }
+            if let Some(dir) = dumped_dir {
+                eprintln!("dumped: {dumped_files} files to {}", dir.display());
             }
             ExitCode::SUCCESS
         }

@@ -23,6 +23,13 @@ options:
   --gateway-key <KEY>      Gateway bearer key (overrides RUNVIL_GATEWAY_API_KEY)
   --model <NAME>           Model binding (overrides RUNVIL_MODEL); `<provider>/<model>` (for example `anthropic/claude-sonnet-4-5`, `openai/gpt-4o`, `gemini/gemini-2.5-pro`) routes directly with the provider's API key env var unless `--gateway-url` is set
   --timeout <SECONDS>      Hard wall-clock timeout in seconds
+  --journal <PATH>         Record run to SQLite journal at PATH (overrides RUNVIL_JOURNAL)
+  --stop-before <SECTION>  Pause before entering SECTION (zero effects in SECTION execute)
+  --stop-after <SECTION>   Pause right after SECTION finishes
+  --step-section           Pause after the first live section finishes
+  --step-effect            Pause after the first live effect answer completes
+  --task <TASK_ID>         Restrict breakpoint or step to one task/fanout arm (for example `0.1`)
+  --dump-store <DIR>       Materialize prompt stores and tool VFS files into DIR after the run
   --error-format <FMT>     Diagnostic format on stderr: text (default) or json
   -h, --help               Show this help";
 
@@ -58,6 +65,14 @@ pub enum TraceTarget {
     File(PathBuf),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopArg {
+    BeforeSection(String),
+    AfterSection(String),
+    NextSection,
+    NextEffect,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct CliArgs {
     pub prompt: PathBuf,
@@ -76,6 +91,10 @@ pub struct CliArgs {
     pub gateway_key: Option<String>,
     pub model: Option<String>,
     pub timeout_secs: Option<u64>,
+    pub journal: Option<PathBuf>,
+    pub stop: Option<StopArg>,
+    pub task_id: Option<String>,
+    pub dump_store: Option<PathBuf>,
     pub error_format: ErrorFormat,
 }
 
@@ -111,6 +130,10 @@ where
     let mut gateway_key: Option<String> = None;
     let mut model: Option<String> = None;
     let mut timeout_secs: Option<u64> = None;
+    let mut journal: Option<PathBuf> = None;
+    let mut stop: Option<StopArg> = None;
+    let mut task_id: Option<String> = None;
+    let mut dump_store: Option<PathBuf> = None;
     let mut error_format = ErrorFormat::Text;
     let mut positional_only = false;
 
@@ -321,6 +344,74 @@ where
                 }
                 timeout_secs = Some(seconds);
             }
+            "journal" => {
+                let value =
+                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--journal must not be empty"),
+                        String::from("Pass a SQLite journal file path after `--journal`."),
+                        hint_format,
+                    ));
+                }
+                journal = Some(PathBuf::from(value));
+            }
+            "stop-before" => {
+                let value =
+                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--stop-before must not be empty"),
+                        String::from("Pass a section heading name after `--stop-before`."),
+                        hint_format,
+                    ));
+                }
+                assign_stop(&mut stop, StopArg::BeforeSection(value), hint_format)?;
+            }
+            "stop-after" => {
+                let value =
+                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--stop-after must not be empty"),
+                        String::from("Pass a section heading name after `--stop-after`."),
+                        hint_format,
+                    ));
+                }
+                assign_stop(&mut stop, StopArg::AfterSection(value), hint_format)?;
+            }
+            "step-section" => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                assign_stop(&mut stop, StopArg::NextSection, hint_format)?;
+            }
+            "step-effect" => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                assign_stop(&mut stop, StopArg::NextEffect, hint_format)?;
+            }
+            "task" => {
+                let value =
+                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--task must not be empty"),
+                        String::from("Pass a task id such as `0` or `0.1` after `--task`."),
+                        hint_format,
+                    ));
+                }
+                task_id = Some(value);
+            }
+            "dump-store" => {
+                let value =
+                    take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--dump-store must not be empty"),
+                        String::from("Pass an output directory path after `--dump-store`."),
+                        hint_format,
+                    ));
+                }
+                dump_store = Some(PathBuf::from(value));
+            }
             "error-format" => {
                 let value =
                     take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
@@ -388,8 +479,30 @@ where
         gateway_key,
         model,
         timeout_secs,
+        journal,
+        stop,
+        task_id,
+        dump_store,
         error_format,
     })))
+}
+
+fn assign_stop(
+    slot: &mut Option<StopArg>,
+    next: StopArg,
+    error_format: ErrorFormat,
+) -> Result<(), CliError> {
+    if slot.is_some() {
+        return Err(cli_error(
+            String::from(
+                "only one breakpoint flag (`--stop-before`, `--stop-after`, `--step-section`, `--step-effect`) may be set",
+            ),
+            String::from("Pass at most one breakpoint or step flag per invocation."),
+            error_format,
+        ));
+    }
+    *slot = Some(next);
+    Ok(())
 }
 
 fn assign_prompt(
@@ -569,6 +682,11 @@ fn flag_takes_required_value(name: &str) -> bool {
             | "gateway-key"
             | "model"
             | "timeout"
+            | "journal"
+            | "stop-before"
+            | "stop-after"
+            | "task"
+            | "dump-store"
             | "error-format"
     )
 }
@@ -693,6 +811,10 @@ mod tests {
                 gateway_key: Some(String::from("secret")),
                 model: Some(String::from("gpt-5")),
                 timeout_secs: Some(180),
+                journal: None,
+                stop: None,
+                task_id: None,
+                dump_store: None,
                 error_format: ErrorFormat::Json,
             }))
         );

@@ -10,6 +10,7 @@ use runvil::harness::{
     make_recorder_error,
 };
 use runvil::{BoxFuture, Error, Timestamp};
+use runvil_journal::RecordObserver;
 use serde_json::{Map, Value, json};
 
 use crate::cli::TraceTarget;
@@ -329,6 +330,97 @@ impl RunRecorder for TraceRecorder {
             )
             .map_err(make_recorder_error)
         })
+    }
+}
+
+impl RecordObserver for TraceRecorder {
+    fn on_run_start(&self, run: RunId, meta: &RunMeta) {
+        let mut state = self.lock();
+        state.active_run_id = Some(run);
+        state.ended = false;
+        let payload = json!({
+            "prompt": self.header.prompt,
+            "gateway_url": self.header.gateway_url,
+            "offline": self.header.offline,
+            "plugins": self.header.plugins,
+        });
+        let _ = write_entry(
+            &mut state,
+            &self.redactor,
+            meta.started_at,
+            Some(run.get()),
+            "run_start",
+            None,
+            None,
+            None,
+            payload,
+        );
+    }
+
+    fn on_record(
+        &self,
+        run: RunId,
+        _seq: u64,
+        record: &Record,
+        event: Option<&Event>,
+        replayed: bool,
+    ) {
+        let kind = match event {
+            Some(ev) => classify_event_kind(ev),
+            None => classify_record_kind(record),
+        };
+        let payload = if replayed {
+            json!({
+                "replayed": true,
+                "record": record.payload,
+            })
+        } else {
+            record.payload.clone()
+        };
+        let mut state = self.lock();
+        let _ = write_entry(
+            &mut state,
+            &self.redactor,
+            TokioTimer.now(),
+            Some(run.get()),
+            kind,
+            Some(&record.task_id),
+            Some(record.task_seq),
+            record.effect_id,
+            payload,
+        );
+    }
+
+    fn on_run_end(&self, run: RunId, result: &Result<String, Error>) {
+        let mut state = self.lock();
+        state.ended = true;
+        let payload = match result {
+            Ok(output) => json!({
+                "status": "succeeded",
+                "output_bytes": output.len(),
+            }),
+            Err(error) if error.is_canceled() => json!({
+                "status": "canceled",
+                "code": error.code.tag(),
+                "message": error.message,
+            }),
+            Err(error) => json!({
+                "status": "failed",
+                "code": error.code.tag(),
+                "message": error.message,
+            }),
+        };
+        let _ = write_entry(
+            &mut state,
+            &self.redactor,
+            TokioTimer.now(),
+            Some(run.get()),
+            "run_end",
+            None,
+            None,
+            None,
+            payload,
+        );
     }
 }
 

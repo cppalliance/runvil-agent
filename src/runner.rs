@@ -13,17 +13,22 @@ use harness_client::{
     provide_gateway_resources, resolve_model_slug,
 };
 use runvil::effect::Round;
-use runvil::harness::{HostResources, InferenceBroker, PieceSink, PluginSource, RunRecorder};
+use runvil::harness::{
+    HostResources, InferenceBroker, PieceSink, PluginSource, RunId, RunRecorder,
+};
 use runvil::model::{Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, ModelId};
 use runvil::vfs::{RealBackend, VfsRef};
 use runvil::{
-    BoxFuture, Error, ErrorCode, ErrorFact, Harness, Host, PromptFinder, RunSetup, ToolInfo,
+    BoxFuture, Error, ErrorCode, ErrorFact, Harness, Host, Prompt, PromptFinder, RunSetup, ToolInfo,
 };
 use runvil_client::{Gateway, GatewayClient, GatewayEndpoint, SecretString};
+use runvil_journal::{
+    BreakpointHit, ForkPoint, Journal, Launch, RecordObserver, Session, StopCondition,
+};
 use serde_json::Value;
 
 use crate::args;
-use crate::cli::{InputArg, PluginArg, TraceTarget};
+use crate::cli::{InputArg, PluginArg, StopArg, TraceTarget};
 use crate::diagnostics::{
     Diagnostic, EXIT_CANCELED, EXIT_GATEWAY, EXIT_PLUGIN, EXIT_RUNTIME, EXIT_USAGE_OR_CHECK,
     ErrorContext, ErrorStage,
@@ -40,6 +45,15 @@ const CANCEL_GRACE_WINDOW: Duration = Duration::from_secs(2);
 const DROP_GRACE_WINDOW: Duration = Duration::from_millis(250);
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub const DEFAULT_JOURNAL_PATH: &str = ".runvil/journal.db";
+
+#[derive(Debug, Clone)]
+pub struct ReplaySource {
+    pub parent_run_id: RunId,
+    pub fork_point: ForkPoint,
+    pub fallback_args: Option<String>,
+}
 
 pub struct RunConfig {
     pub prompt: PathBuf,
@@ -58,6 +72,11 @@ pub struct RunConfig {
     pub gateway_key: Option<String>,
     pub model: Option<String>,
     pub timeout_secs: Option<u64>,
+    pub journal: Option<PathBuf>,
+    pub stop: Option<StopArg>,
+    pub task_id: Option<String>,
+    pub dump_store: Option<PathBuf>,
+    pub replay: Option<ReplaySource>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -70,6 +89,18 @@ pub enum RunOutcome {
     },
     Completed {
         output: Option<String>,
+        run_id: Option<RunId>,
+        dumped_dir: Option<PathBuf>,
+        dumped_files: usize,
+        warnings: Vec<String>,
+    },
+    Paused {
+        run_id: RunId,
+        parent_run_id: Option<RunId>,
+        replayed_records: u64,
+        hit: BreakpointHit,
+        dumped_dir: Option<PathBuf>,
+        dumped_files: usize,
         warnings: Vec<String>,
     },
 }
@@ -136,6 +167,89 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
     let mut warnings = discovery.warnings.clone();
     warnings.extend(discovered_plugins.warnings.clone());
 
+    let explicit_journal = config
+        .journal
+        .clone()
+        .or_else(|| non_empty_env("RUNVIL_JOURNAL").map(PathBuf::from));
+    let stop_condition = build_stop_condition(config.stop.as_ref(), config.task_id.as_deref());
+    let needs_journal = !config.check
+        && (explicit_journal.is_some()
+            || stop_condition.is_some()
+            || config.dump_store.is_some()
+            || config.replay.is_some());
+    let journal_path = needs_journal
+        .then(|| explicit_journal.unwrap_or_else(|| PathBuf::from(DEFAULT_JOURNAL_PATH)));
+
+    let raw_model = config.model.or_else(|| non_empty_env("RUNVIL_MODEL"));
+
+    let mut journal_handle: Option<Journal> = None;
+    let mut journal_session: Option<Session> = None;
+    let mut pre_resolved_args: Option<String> = None;
+
+    if let Some(ref jpath) = journal_path {
+        let prompt_paths = discovery.finder.prompt_paths();
+        let pre_parsed =
+            Prompt::parse(&*discovery.finder, &discovery.entry_name).map_err(|error| {
+                let ctx = ErrorContext {
+                    prompt_display: discovery.prompt_display.clone(),
+                    prompt_paths: &prompt_paths,
+                    searched_dirs: &discovery.searched_dirs,
+                    searched_plugin_dirs: &discovered_plugins.searched_dirs,
+                    installed_packs: &[],
+                    offline: config.offline,
+                    stage: ErrorStage::Parse,
+                };
+                RunFailure {
+                    diagnostic: Diagnostic::from_runvil_error(&error, &ctx),
+                    redactor: redactor.clone(),
+                }
+            })?;
+        let resolved_args = resolve_run_args(
+            &pre_parsed,
+            config.input.as_ref(),
+            config
+                .replay
+                .as_ref()
+                .and_then(|r| r.fallback_args.as_deref()),
+            true,
+        )
+        .map_err(|diagnostic| RunFailure {
+            diagnostic,
+            redactor: redactor.clone(),
+        })?;
+        pre_resolved_args = Some(resolved_args.clone());
+
+        let journal = open_journal(jpath).await.map_err(|diagnostic| RunFailure {
+            diagnostic,
+            redactor: redactor.clone(),
+        })?;
+        let launch = Launch {
+            prompt: discovery.prompt_display.clone(),
+            args: resolved_args,
+            model: raw_model.clone(),
+        };
+        let session = if let Some(ref replay) = config.replay {
+            journal
+                .fork(
+                    replay.parent_run_id,
+                    replay.fork_point.clone(),
+                    Some(launch),
+                )
+                .await
+                .map_err(|error| RunFailure {
+                    diagnostic: journal_diagnostic("journal.fork_failed", &error),
+                    redactor: redactor.clone(),
+                })?
+        } else {
+            journal.start(launch)
+        };
+        if let Some(condition) = stop_condition {
+            session.set_stop_condition(condition);
+        }
+        journal_handle = Some(journal);
+        journal_session = Some(session);
+    }
+
     let gateway_cell = Arc::new(OnceLock::<(GatewayEndpoint, SecretString)>::new());
     let resources =
         build_resources(Arc::clone(&gateway_cell)).map_err(|diagnostic| RunFailure {
@@ -150,8 +264,14 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
         .collect::<Vec<_>>();
     let searched_plugin_dirs = discovered_plugins.searched_dirs.clone();
     let finder = Arc::clone(&discovery.finder);
+    let session_for_host = journal_session.clone();
     let host = tokio::task::spawn_blocking(move || {
-        build_host(finder, resources, &discovered_plugins)
+        build_host(
+            finder,
+            resources,
+            &discovered_plugins,
+            session_for_host.as_ref(),
+        )
     })
     .await
     .map_err(|error| RunFailure {
@@ -223,8 +343,18 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
     let plugins_loaded = active_plugins.len();
 
     let validate_when_omitted = !config.check;
-    let args_json =
-        match args::resolve_args(&parsed, config.input.as_ref(), validate_when_omitted, None) {
+    let args_json = if let Some(resolved) = pre_resolved_args {
+        resolved
+    } else {
+        match resolve_run_args(
+            &parsed,
+            config.input.as_ref(),
+            config
+                .replay
+                .as_ref()
+                .and_then(|r| r.fallback_args.as_deref()),
+            validate_when_omitted,
+        ) {
             Ok(args_json) => args_json,
             Err(diagnostic) => {
                 let _ = tokio::task::spawn_blocking(move || drop(host)).await;
@@ -233,7 +363,8 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
                     redactor,
                 });
             }
-        };
+        }
+    };
 
     if config.check {
         let _ = tokio::task::spawn_blocking(move || drop(host)).await;
@@ -256,7 +387,6 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
         }
     };
 
-    let raw_model = config.model.or_else(|| non_empty_env("RUNVIL_MODEL"));
     let explicit_gateway_url = config
         .gateway_url
         .as_deref()
@@ -409,20 +539,64 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
         None => None,
     };
 
-    let recorder: Arc<dyn RunRecorder> = match &trace_recorder {
-        Some(recorder) => Arc::clone(recorder) as Arc<dyn RunRecorder>,
-        None => Arc::new(NoopRecorder::new()),
+    let setup = if let Some(ref session) = journal_session {
+        if let Some(ref recorder) = trace_recorder {
+            session.set_observer(Arc::clone(recorder) as Arc<dyn RecordObserver>);
+        }
+        let mut setup = match session.setup(broker, Arc::new(TokioTimer)) {
+            Ok(setup) => setup.args(args_json).vfs(vfs),
+            Err(error) => {
+                let ctx = ErrorContext {
+                    prompt_display: discovery.prompt_display.clone(),
+                    prompt_paths: &prompt_paths,
+                    searched_dirs: &discovery.searched_dirs,
+                    searched_plugin_dirs: &searched_plugin_dirs,
+                    installed_packs: &installed_packs,
+                    offline: config.offline,
+                    stage: ErrorStage::Parse,
+                };
+                let diagnostic = Diagnostic::from_runvil_error(&error, &ctx);
+                let _ = tokio::task::spawn_blocking(move || drop(host)).await;
+                return Err(RunFailure {
+                    diagnostic,
+                    redactor,
+                });
+            }
+        };
+        if let Some(model_id) = selected_model {
+            setup = setup.selected_model(model_id);
+        }
+        setup
+    } else {
+        let recorder: Arc<dyn RunRecorder> = match &trace_recorder {
+            Some(recorder) => Arc::clone(recorder) as Arc<dyn RunRecorder>,
+            None => Arc::new(NoopRecorder::new()),
+        };
+        let mut setup = RunSetup::new(recorder, broker, TokioTimer)
+            .args(args_json)
+            .vfs(vfs);
+        if let Some(model_id) = selected_model {
+            setup = setup.selected_model(model_id);
+        }
+        setup
     };
-
-    let mut setup = RunSetup::new(recorder, broker, TokioTimer)
-        .args(args_json)
-        .vfs(vfs);
-    if let Some(model_id) = selected_model {
-        setup = setup.selected_model(model_id);
-    }
 
     let harness = Harness::new(Arc::clone(&host), parsed, setup);
     let control = harness.control();
+    if let Some(ref session) = journal_session
+        && let Err(error) = session.bind_control(control.clone())
+    {
+        let _ = tokio::task::spawn_blocking(move || drop(host)).await;
+        return Err(RunFailure {
+            diagnostic: Diagnostic::new(
+                EXIT_RUNTIME,
+                "journal.bind_failed",
+                error.message,
+                "Retry the command with a fresh journal session.",
+            ),
+            redactor,
+        });
+    }
     let mut run_future = Box::pin(harness.run());
 
     let cancel_cause = drive_with_limits(
@@ -478,10 +652,77 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
         redactor: redactor.clone(),
     })?;
 
-    let output = report.result.map_err(|error| RunFailure {
-        diagnostic: Diagnostic::from_runvil_error(&error, &runtime_ctx),
-        redactor: redactor.clone(),
-    })?;
+    let recorded_run_id = journal_session.as_ref().and_then(Session::run_id);
+
+    if let Some(ref session) = journal_session
+        && let Some(hit) = session.breakpoint_hit()
+    {
+        let run_id = report.run_id;
+        let pause_cutoff = usize::try_from(hit.pause_seq).ok();
+        let (dumped_dir, dumped_files) = maybe_dump_store(
+            journal_handle.as_ref(),
+            run_id,
+            pause_cutoff,
+            config.dump_store.as_deref(),
+        )
+        .await
+        .map_err(|diagnostic| RunFailure {
+            diagnostic,
+            redactor: redactor.clone(),
+        })?;
+        let (parent_run_id, replayed_records) = if let Some(ref journal) = journal_handle {
+            match journal.run_info(run_id).await {
+                Ok(info) => (info.parent_run_id, info.replayed_records),
+                Err(_) => (None, 0),
+            }
+        } else {
+            (None, 0)
+        };
+        return Ok(RunOutcome::Paused {
+            run_id,
+            parent_run_id,
+            replayed_records,
+            hit,
+            dumped_dir,
+            dumped_files,
+            warnings,
+        });
+    }
+
+    let output = match report.result {
+        Ok(output) => output,
+        Err(error) => {
+            if let Some(run_id) = recorded_run_id {
+                let _ = maybe_dump_store(
+                    journal_handle.as_ref(),
+                    run_id,
+                    None,
+                    config.dump_store.as_deref(),
+                )
+                .await;
+            }
+            return Err(RunFailure {
+                diagnostic: Diagnostic::from_runvil_error(&error, &runtime_ctx),
+                redactor: redactor.clone(),
+            });
+        }
+    };
+
+    let (dumped_dir, dumped_files) = if let Some(run_id) = recorded_run_id {
+        maybe_dump_store(
+            journal_handle.as_ref(),
+            run_id,
+            None,
+            config.dump_store.as_deref(),
+        )
+        .await
+        .map_err(|diagnostic| RunFailure {
+            diagnostic,
+            redactor: redactor.clone(),
+        })?
+    } else {
+        (None, 0)
+    };
 
     if let Some(output_path) = &config.output {
         write_output_atomic(output_path, &output).map_err(|diagnostic| RunFailure {
@@ -490,12 +731,18 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
         })?;
         return Ok(RunOutcome::Completed {
             output: None,
+            run_id: recorded_run_id,
+            dumped_dir,
+            dumped_files,
             warnings,
         });
     }
 
     Ok(RunOutcome::Completed {
         output: Some(output),
+        run_id: recorded_run_id,
+        dumped_dir,
+        dumped_files,
         warnings,
     })
 }
@@ -679,6 +926,7 @@ fn build_host(
     prompts: Arc<AgentPromptFinder>,
     resources: HostResources,
     discovered: &DiscoveredPlugins,
+    session: Option<&Session>,
 ) -> Arc<Host> {
     let mut builder = Host::builder(prompts as Arc<dyn PromptFinder>).with_resources(resources);
     for file in &discovered.files {
@@ -691,7 +939,91 @@ fn build_host(
             .with_plugin(runvil_plugin_sdk::entry::<urls_plugin::Urls>)
             .with_plugin(runvil_plugin_sdk::entry::<bashkit_plugin::Bashkit>);
     }
+    if let Some(session) = session.cloned() {
+        builder = builder.with_rust_plugin(move |registry| session.wrap_packs(registry));
+    }
     builder.build()
+}
+
+pub async fn open_journal(path: &Path) -> Result<Journal, Diagnostic> {
+    if path.as_os_str() != ":memory:"
+        && let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(|error| {
+            Diagnostic::new(
+                EXIT_RUNTIME,
+                "journal.io_error",
+                format!("cannot create journal directory {parent:?}: {error}"),
+                format!("Verify write permissions for journal directory {parent:?}."),
+            )
+        })?;
+    }
+    Journal::open(path)
+        .await
+        .map_err(|error| journal_diagnostic("journal.open_failed", &error))
+}
+
+pub fn journal_diagnostic(code: &str, error: &runvil_journal::JournalError) -> Diagnostic {
+    Diagnostic::new(
+        EXIT_RUNTIME,
+        code,
+        error.to_string(),
+        "Verify the `--journal` file path, run id, and cutoff point (`runvil-agent runs` lists available runs).",
+    )
+}
+
+fn build_stop_condition(stop: Option<&StopArg>, task_id: Option<&str>) -> Option<StopCondition> {
+    let task_id = task_id.map(str::to_owned);
+    match stop? {
+        StopArg::BeforeSection(section) => Some(StopCondition::BeforeSection {
+            section: section.clone(),
+            task_id,
+        }),
+        StopArg::AfterSection(section) => Some(StopCondition::AfterSection {
+            section: section.clone(),
+            task_id,
+        }),
+        StopArg::NextSection => Some(StopCondition::NextSection { task_id }),
+        StopArg::NextEffect => Some(StopCondition::NextEffect { task_id }),
+    }
+}
+
+fn resolve_run_args(
+    prompt: &Prompt,
+    input: Option<&InputArg>,
+    fallback_args: Option<&str>,
+    validate_when_omitted: bool,
+) -> Result<String, Diagnostic> {
+    if input.is_none()
+        && let Some(raw_json) = fallback_args
+    {
+        return args::resolve_args(
+            prompt,
+            Some(&InputArg::Inline(raw_json.to_owned())),
+            validate_when_omitted,
+            None,
+        );
+    }
+    args::resolve_args(prompt, input, validate_when_omitted, None)
+}
+
+async fn maybe_dump_store(
+    journal: Option<&Journal>,
+    run_id: RunId,
+    cutoff: Option<usize>,
+    dump_dir: Option<&Path>,
+) -> Result<(Option<PathBuf>, usize), Diagnostic> {
+    let (Some(journal), Some(dir)) = (journal, dump_dir) else {
+        return Ok((None, 0));
+    };
+    let files = journal
+        .materialize(run_id, cutoff)
+        .await
+        .map_err(|error| journal_diagnostic("journal.materialize_failed", &error))?;
+    let exported = files
+        .export(dir)
+        .map_err(|error| journal_diagnostic("journal.export_failed", &error))?;
+    Ok((Some(dir.to_path_buf()), exported.len()))
 }
 
 fn inspect_plugin_reports(
@@ -996,6 +1328,11 @@ mod tests {
             gateway_key: None,
             model: None,
             timeout_secs: None,
+            journal: None,
+            stop: None,
+            task_id: None,
+            dump_store: None,
+            replay: None,
         })
         .await
         .unwrap();
@@ -1027,6 +1364,11 @@ mod tests {
             gateway_key: None,
             model: None,
             timeout_secs: None,
+            journal: None,
+            stop: None,
+            task_id: None,
+            dump_store: None,
+            replay: None,
         })
         .await
         .unwrap();
@@ -1035,6 +1377,9 @@ mod tests {
             ran,
             RunOutcome::Completed {
                 output: Some(String::from("Target: Alphabet Inc.")),
+                run_id: None,
+                dumped_dir: None,
+                dumped_files: 0,
                 warnings: Vec::new(),
             }
         );
@@ -1086,11 +1431,19 @@ mod tests {
             gateway_key: None,
             model: None,
             timeout_secs: None,
+            journal: None,
+            stop: None,
+            task_id: None,
+            dump_store: None,
+            replay: None,
         })
         .await
         .unwrap();
 
-        let RunOutcome::Completed { output, warnings } = outcome else {
+        let RunOutcome::Completed {
+            output, warnings, ..
+        } = outcome
+        else {
             panic!("expected Completed");
         };
         assert_eq!(output, Some(String::from("from-first")));
@@ -1140,6 +1493,11 @@ mod tests {
             gateway_key: Some(String::from("super-secret-key-xyz")),
             model: None,
             timeout_secs: None,
+            journal: None,
+            stop: None,
+            task_id: None,
+            dump_store: None,
+            replay: None,
         })
         .await
         .unwrap();
@@ -1148,6 +1506,9 @@ mod tests {
             outcome,
             RunOutcome::Completed {
                 output: None,
+                run_id: None,
+                dumped_dir: None,
+                dumped_files: 0,
                 warnings: Vec::new(),
             }
         );
@@ -1200,6 +1561,11 @@ mod tests {
             gateway_key: None,
             model: None,
             timeout_secs: None,
+            journal: None,
+            stop: None,
+            task_id: None,
+            dump_store: None,
+            replay: None,
         })
         .await
         .err()
@@ -1229,6 +1595,129 @@ mod tests {
             assert_eq!(diag.code(), "provider.auth_failed");
             assert!(diag.message().contains(spec.key_env));
         }
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn records_journal_pauses_at_breakpoint_dumps_store_and_replays_edited_step() {
+        let dir = temp_dir("journal-debug-loop");
+        let journal_path = dir.join("runs.db");
+        let dump_dir = dir.join("snap");
+        let prompt = dir.join("pipe.md");
+        fs::write(
+            &prompt,
+            "---\nname: pipe\ndescription: Pipeline\nrunvil: 0\n---\n\n\
+             ## Step1\n\n```lua\nstore.write('s1.md', 'stage-1-ok')\nvar.s1 = 'stage-1-ok'\n```\n\n\
+             ## Step2\n\n```lua\nstore.write('s2.md', var.s1 .. '+stage-2')\nvar.s2 = store.read('s2.md')\n```\n\n\
+             ## Step3\n\n```lua\nstore.write('s3.md', 'old-step-3')\nreturn store.read('s3.md')\n```\n",
+        )
+        .unwrap();
+
+        // Pause after Step2 and dump store snapshot.
+        let paused = execute(RunConfig {
+            prompt: prompt.clone(),
+            input: None,
+            output: None,
+            include_dirs: Vec::new(),
+            plugins: Vec::new(),
+            no_user_plugins: true,
+            no_system_plugins: true,
+            no_default_plugins: false,
+            check: false,
+            offline: true,
+            trace: None,
+            workdir: None,
+            gateway_url: None,
+            gateway_key: None,
+            model: None,
+            timeout_secs: None,
+            journal: Some(journal_path.clone()),
+            stop: Some(StopArg::AfterSection(String::from("Step2"))),
+            task_id: None,
+            dump_store: Some(dump_dir.clone()),
+            replay: None,
+        })
+        .await
+        .unwrap();
+
+        let RunOutcome::Paused {
+            run_id,
+            hit,
+            dumped_files,
+            ..
+        } = paused
+        else {
+            panic!("expected Paused");
+        };
+        assert_eq!(hit.section.as_deref(), Some("Step2"));
+        assert_eq!(dumped_files, 2);
+        assert_eq!(
+            fs::read_to_string(dump_dir.join("store/0/s1.md")).unwrap(),
+            "stage-1-ok"
+        );
+        assert_eq!(
+            fs::read_to_string(dump_dir.join("store/0/s2.md")).unwrap(),
+            "stage-1-ok+stage-2"
+        );
+        assert!(!dump_dir.join("store/0/s3.md").exists());
+
+        // Edit Step3 and replay from PauseOrEnd.
+        fs::write(
+            &prompt,
+            "---\nname: pipe\ndescription: Pipeline\nrunvil: 0\n---\n\n\
+             ## Step1\n\n```lua\nstore.write('s1.md', 'stage-1-ok')\nvar.s1 = 'stage-1-ok'\n```\n\n\
+             ## Step2\n\n```lua\nstore.write('s2.md', var.s1 .. '+stage-2')\nvar.s2 = store.read('s2.md')\n```\n\n\
+             ## Step3\n\n```lua\nstore.write('s3.md', store.read('s2.md') .. '+EDITED-3')\nreturn store.read('s3.md')\n```\n",
+        )
+        .unwrap();
+
+        let completed = execute(RunConfig {
+            prompt,
+            input: None,
+            output: None,
+            include_dirs: Vec::new(),
+            plugins: Vec::new(),
+            no_user_plugins: true,
+            no_system_plugins: true,
+            no_default_plugins: false,
+            check: false,
+            offline: true,
+            trace: None,
+            workdir: None,
+            gateway_url: None,
+            gateway_key: None,
+            model: None,
+            timeout_secs: None,
+            journal: Some(journal_path),
+            stop: None,
+            task_id: None,
+            dump_store: Some(dump_dir.clone()),
+            replay: Some(ReplaySource {
+                parent_run_id: run_id,
+                fork_point: ForkPoint::PauseOrEnd,
+                fallback_args: None,
+            }),
+        })
+        .await
+        .unwrap();
+
+        let RunOutcome::Completed {
+            output,
+            run_id: run2_id,
+            dumped_files: files2,
+            ..
+        } = completed
+        else {
+            panic!("expected Completed");
+        };
+        assert_ne!(run2_id, Some(run_id));
+        assert_eq!(output.as_deref(), Some("stage-1-ok+stage-2+EDITED-3"));
+        assert_eq!(files2, 3);
+        assert_eq!(
+            fs::read_to_string(dump_dir.join("store/0/s3.md")).unwrap(),
+            "stage-1-ok+stage-2+EDITED-3"
+        );
 
         fs::remove_dir_all(dir).unwrap();
     }
