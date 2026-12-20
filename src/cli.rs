@@ -27,6 +27,8 @@ run / replay options:
   --workdir <DIR>          Expose DIR as the run filesystem root (default: memory VFS)
   --gateway-url <URL>      Runvil Gateway base URL (overrides RUNVIL_GATEWAY_URL)
   --gateway-key <KEY>      Gateway bearer key (overrides RUNVIL_GATEWAY_API_KEY)
+  --brave-key <KEY>        Brave Search API key for direct web/search (overrides BRAVE_API_KEY)
+  --search-rps <RPS>       Positive finite web/search requests-per-second limit (overrides RUNVIL_SEARCH_RPS)
   --model <NAME>           Model binding (overrides RUNVIL_MODEL); `<provider>/<model>` (for example `anthropic/claude-sonnet-4-5`, `openai/gpt-4o`, `gemini/gemini-2.5-pro`) routes directly with the provider's API key env var unless `--gateway-url` is set
   --timeout <SECONDS>      Hard wall-clock timeout in seconds
   --journal <PATH>         Record or read SQLite journal at PATH (overrides RUNVIL_JOURNAL; default `.runvil/journal.db`)
@@ -46,7 +48,7 @@ replay cutoff options:
   --until-task <TASK_ID>   Restrict --until-before / --until-after to one task id
   --occurrence <N>         1-based occurrence index for --until-before / --until-after (default: 1)";
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum ParseOutcome {
     Help,
     Run(Box<CliArgs>),
@@ -71,7 +73,7 @@ pub enum ForkCutoff {
     },
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct ReplayArgs {
     pub parent_run_id: i64,
     pub prompt_override: Option<PathBuf>,
@@ -88,6 +90,8 @@ pub struct ReplayArgs {
     pub workdir: Option<PathBuf>,
     pub gateway_url: Option<String>,
     pub gateway_key: Option<String>,
+    pub brave_key: Option<String>,
+    pub search_rps: Option<f64>,
     pub model: Option<String>,
     pub timeout_secs: Option<u64>,
     pub journal: Option<PathBuf>,
@@ -153,7 +157,7 @@ pub enum StopArg {
     NextEffect,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct CliArgs {
     pub prompt: PathBuf,
     pub input: Option<InputArg>,
@@ -169,6 +173,8 @@ pub struct CliArgs {
     pub workdir: Option<PathBuf>,
     pub gateway_url: Option<String>,
     pub gateway_key: Option<String>,
+    pub brave_key: Option<String>,
+    pub search_rps: Option<f64>,
     pub model: Option<String>,
     pub timeout_secs: Option<u64>,
     pub journal: Option<PathBuf>,
@@ -227,6 +233,8 @@ fn parse_run(raw_args: &[String]) -> Result<ParseOutcome, CliError> {
     let mut workdir: Option<PathBuf> = None;
     let mut gateway_url: Option<String> = None;
     let mut gateway_key: Option<String> = None;
+    let mut brave_key: Option<String> = None;
+    let mut search_rps: Option<f64> = None;
     let mut model: Option<String> = None;
     let mut timeout_secs: Option<u64> = None;
     let mut journal: Option<PathBuf> = None;
@@ -398,6 +406,23 @@ fn parse_run(raw_args: &[String]) -> Result<ParseOutcome, CliError> {
                 }
                 gateway_key = Some(value);
             }
+            "brave-key" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--brave-key must not be empty"),
+                        String::from(
+                            "Pass a non-empty Brave Search API key after `--brave-key` or set `BRAVE_API_KEY`.",
+                        ),
+                        hint_format,
+                    ));
+                }
+                brave_key = Some(value);
+            }
+            "search-rps" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                search_rps = Some(parse_search_rps(&value, hint_format)?);
+            }
             "model" => {
                 let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
                 if value.is_empty() {
@@ -558,6 +583,8 @@ fn parse_run(raw_args: &[String]) -> Result<ParseOutcome, CliError> {
         workdir,
         gateway_url,
         gateway_key,
+        brave_key,
+        search_rps,
         model,
         timeout_secs,
         journal,
@@ -594,6 +621,8 @@ fn parse_replay(raw_args: &[String], mode: ReplayMode) -> Result<ParseOutcome, C
     let mut workdir: Option<PathBuf> = None;
     let mut gateway_url: Option<String> = None;
     let mut gateway_key: Option<String> = None;
+    let mut brave_key: Option<String> = None;
+    let mut search_rps: Option<f64> = None;
     let mut model: Option<String> = None;
     let mut timeout_secs: Option<u64> = None;
     let mut journal: Option<PathBuf> = None;
@@ -831,6 +860,23 @@ fn parse_replay(raw_args: &[String], mode: ReplayMode) -> Result<ParseOutcome, C
                 }
                 gateway_key = Some(value);
             }
+            "brave-key" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--brave-key must not be empty"),
+                        String::from(
+                            "Pass a non-empty Brave Search API key after `--brave-key` or set `BRAVE_API_KEY`.",
+                        ),
+                        hint_format,
+                    ));
+                }
+                brave_key = Some(value);
+            }
+            "search-rps" => {
+                let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
+                search_rps = Some(parse_search_rps(&value, hint_format)?);
+            }
             "model" => {
                 let value = take_value(flag_name, inline_value, raw_args, &mut index, hint_format)?;
                 if value.is_empty() {
@@ -1009,6 +1055,8 @@ fn parse_replay(raw_args: &[String], mode: ReplayMode) -> Result<ParseOutcome, C
         workdir,
         gateway_url,
         gateway_key,
+        brave_key,
+        search_rps,
         model,
         timeout_secs,
         journal,
@@ -1458,6 +1506,38 @@ fn has_prompt_after(remaining: &[String]) -> bool {
     false
 }
 
+fn parse_search_rps(raw: &str, error_format: ErrorFormat) -> Result<f64, CliError> {
+    let parsed = raw.parse::<f64>().ok().filter(|rps| rps.is_finite());
+    let Some(rps) = parsed else {
+        return Err(cli_error(
+            format!("invalid --search-rps value: {raw:?}"),
+            String::from(
+                "Pass a positive finite number of requests per second, such as `--search-rps 1` or `--search-rps 0.5`.",
+            ),
+            error_format,
+        ));
+    };
+    if rps <= 0.0 {
+        return Err(cli_error(
+            format!("--search-rps must be greater than 0, got {raw:?}"),
+            String::from(
+                "Pass a positive finite number of requests per second, such as `--search-rps 1` or `--search-rps 0.5`.",
+            ),
+            error_format,
+        ));
+    }
+    harness_client::RateLimit::per_second(rps).map_err(|_| {
+        cli_error(
+            format!("--search-rps value out of range: {raw:?}"),
+            String::from(
+                "Pass a positive finite number of requests per second, such as `--search-rps 1` or `--search-rps 0.5`.",
+            ),
+            error_format,
+        )
+    })?;
+    Ok(rps)
+}
+
 fn flag_takes_required_value(name: &str) -> bool {
     matches!(
         name,
@@ -1473,6 +1553,8 @@ fn flag_takes_required_value(name: &str) -> bool {
             | "workdir"
             | "gateway-url"
             | "gateway-key"
+            | "brave-key"
+            | "search-rps"
             | "model"
             | "timeout"
             | "journal"
@@ -1579,6 +1661,10 @@ mod tests {
             "--gateway-url=http://127.0.0.1:8189/v1",
             "--gateway-key",
             "secret",
+            "--brave-key",
+            "brave-secret",
+            "--search-rps",
+            "2.5",
             "--model",
             "gpt-5",
             "--timeout",
@@ -1608,6 +1694,8 @@ mod tests {
                 workdir: Some(PathBuf::from("/tmp/work")),
                 gateway_url: Some(String::from("http://127.0.0.1:8189/v1")),
                 gateway_key: Some(String::from("secret")),
+                brave_key: Some(String::from("brave-secret")),
+                search_rps: Some(2.5),
                 model: Some(String::from("gpt-5")),
                 timeout_secs: Some(180),
                 journal: None,
@@ -1699,6 +1787,31 @@ mod tests {
         let empty_key = parse(["a.md", "--gateway-key", ""]).unwrap_err();
         assert_eq!(empty_key.message, "--gateway-key must not be empty");
 
+        let empty_brave = parse(["a.md", "--brave-key", ""]).unwrap_err();
+        assert_eq!(empty_brave.message, "--brave-key must not be empty");
+
+        for zero_or_neg in ["0", "0.0", "-1", "-0.5"] {
+            let err = parse(["a.md", "--search-rps", zero_or_neg]).unwrap_err();
+            assert_eq!(
+                err.message,
+                format!("--search-rps must be greater than 0, got {zero_or_neg:?}")
+            );
+        }
+        for bad_rps in ["abc", "NaN", "inf", "-inf", ""] {
+            let err = parse(["a.md", "--search-rps", bad_rps]).unwrap_err();
+            assert_eq!(
+                err.message,
+                format!("invalid --search-rps value: {bad_rps:?}")
+            );
+        }
+        for out_of_range in ["1e300", "1e-300"] {
+            let err = parse(["a.md", "--search-rps", out_of_range]).unwrap_err();
+            assert_eq!(
+                err.message,
+                format!("--search-rps value out of range: {out_of_range:?}")
+            );
+        }
+
         let value_not_format = parse(["--input", "--error-format=json"]).unwrap_err();
         assert_eq!(value_not_format.message, "missing required prompt file");
         assert_eq!(value_not_format.error_format, ErrorFormat::Text);
@@ -1752,20 +1865,43 @@ mod tests {
         assert_eq!(args.task_id.as_deref(), Some("0.1"));
         assert_eq!(args.dump_store, Some(PathBuf::from("snap")));
 
-        let step = parse(["step", "2", "--effect", "--journal", "j.db"]).unwrap();
+        let step = parse([
+            "step",
+            "2",
+            "--effect",
+            "--journal",
+            "j.db",
+            "--brave-key=BSA-step-key",
+            "--search-rps=0.5",
+        ])
+        .unwrap();
         let ParseOutcome::Replay(step_args) = step else {
             panic!("expected Replay for step");
         };
         assert_eq!(step_args.parent_run_id, 2);
         assert_eq!(step_args.cutoff, ForkCutoff::PauseOrEnd);
         assert_eq!(step_args.stop, Some(StopArg::NextEffect));
+        assert_eq!(step_args.brave_key.as_deref(), Some("BSA-step-key"));
+        assert_eq!(step_args.search_rps, Some(0.5));
 
-        let cont = parse(["continue", "2", "--journal", "j.db"]).unwrap();
+        let cont = parse([
+            "continue",
+            "2",
+            "--journal",
+            "j.db",
+            "--brave-key",
+            "BSA-cont-key",
+            "--search-rps",
+            "4",
+        ])
+        .unwrap();
         let ParseOutcome::Replay(cont_args) = cont else {
             panic!("expected Replay for continue");
         };
         assert_eq!(cont_args.stop, None);
         assert_eq!(cont_args.cutoff, ForkCutoff::PauseOrEnd);
+        assert_eq!(cont_args.brave_key.as_deref(), Some("BSA-cont-key"));
+        assert_eq!(cont_args.search_rps, Some(4.0));
 
         let runs = parse(["runs", "--journal", "j.db", "--json"]).unwrap();
         assert_eq!(

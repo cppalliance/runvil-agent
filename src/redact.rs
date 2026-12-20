@@ -19,6 +19,7 @@ const SECRET_PREFIXES: &[&str] = &[
     "ghr_",
     "AKIA",
     "AIza",
+    "BSA",
     "rvk_",
     "sk-",
 ];
@@ -29,6 +30,7 @@ const SENSITIVE_KEYS: &[&str] = &[
     "api_key",
     "apikey",
     "x-api-key",
+    "x-subscription-token",
     "access_token",
     "refresh_token",
     "client_secret",
@@ -290,6 +292,10 @@ mod tests {
             redactor.redact_str("person’s key — sk-proj-1234567890abcdef1234567890 привет 🦀"),
             "person’s key — [REDACTED] привет 🦀"
         );
+        assert_eq!(
+            redactor.redact_str("brave key BSA1234567890abcdef1234567890 leaked"),
+            "brave key [REDACTED] leaked"
+        );
     }
 
     #[test]
@@ -299,6 +305,7 @@ mod tests {
             "headers": {
                 "Authorization": "Bearer raw-header-secret",
                 "x-api-key": "raw-api-key",
+                "x-subscription-token": "raw-brave-token",
                 "content-type": "application/json"
             },
             "note": "saw gw-secret-999 in body",
@@ -311,6 +318,7 @@ mod tests {
                 "headers": {
                     "Authorization": "[REDACTED]",
                     "x-api-key": "[REDACTED]",
+                    "x-subscription-token": "[REDACTED]",
                     "content-type": "application/json"
                 },
                 "note": "saw [REDACTED] in body",

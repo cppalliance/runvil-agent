@@ -109,12 +109,16 @@ Built-in direct provider prefixes and their API key environment variables:
 | `nvidia/<model>` | `NVIDIA_API_KEY` |
 | `stepfun/<model>` | `STEPFUN_API_KEY` |
 
-### Plugins
+Direct cloud providers synthesize a single-model catalog entry (`context = 200,000`, `thinking = Never`), except `gemini/<model>` (and `google/<model>`), which advertises `context = 1,048,576`, `max_output = 65,536`, and `thinking = Switchable`.
 
-Built-in linked packs enabled by default: `runvil/std`, `runvil/web`, `runvil/urls`, `runvil/bash`. (`web/search` requires a Gateway resolved with an API key; direct cloud providers and keyless loopback Gateways support `web/fetch` only.)
+### Plugins & Web Search
+
+Built-in linked packs enabled by default: `runvil/std`, `runvil/web`, `runvil/urls`, `runvil/bash`. `web/search` runs either directly against Brave Search when `BRAVE_API_KEY` or `--brave-key` is set in direct provider mode (paced at `1.0` req/s by default, configurable via `--search-rps` / `RUNVIL_SEARCH_RPS`) or through a Runvil Gateway (keyed or keyless loopback; unpaced unless `--search-rps` / `RUNVIL_SEARCH_RPS` is set). `--offline` disables `web/search`.
 
 | Flag | Meaning |
 |---|---|
+| `--brave-key <KEY>` | Brave Search API key for direct `web/search` when running without a Gateway (overrides `BRAVE_API_KEY`). |
+| `--search-rps <RPS>` | Positive finite requests-per-second limit for `web/search` (overrides `RUNVIL_SEARCH_RPS`; default `1.0` req/s on direct Brave, unpaced on Gateway unless set; invalid values exit `2`). |
 | `--plugins-dir <DIR>` | Repeatable directory searched for C-ABI shared-library plugins after the prompt directory. |
 | `--plugin <PATH>` | Repeatable explicit allowlist file. Passing `--plugin` unconditionally disables built-ins and default search dirs (`prompt_dir`, user, system), while still scanning any `--plugins-dir` passed on the CLI. |
 | `--no-user-plugins` | Skip `~/.runvil/plugins`. |
@@ -168,6 +172,9 @@ Only one cutoff flag (`--until-before`, `--until-after`, `--until-record`) may b
 - `RUNVIL_MODEL` - default `--model`
 - `RUNVIL_GATEWAY_URL` - default `--gateway-url`
 - `RUNVIL_GATEWAY_API_KEY` - default `--gateway-key` (always redacted from diagnostics, traces, and inspect output)
+- `BRAVE_API_KEY` - default `--brave-key` for direct Brave `web/search` when running without a Gateway (always redacted from diagnostics, traces, and inspect output)
+- `RUNVIL_SEARCH_RPS` - default `--search-rps` positive finite requests-per-second cap for `web/search` (invalid values exit `2`)
+- `BRAVE_SEARCH_BASE_URL` - override Brave Search API base URL for direct `web/search` (default `https://api.search.brave.com/res/v1`)
 - `RUNVIL_JOURNAL` - default `--journal`
 - `RUNVIL_INCLUDE_DIRS` - OS path-list of extra prompt include directories (searched after prompt dir and `--include-dir`)
 
@@ -200,4 +207,4 @@ With `--error-format json`, stderr emits one JSON object:
 
 - **Keep stdout clean:** Final prompt text goes to stdout; `recorded: run <ID>`, `paused: run <ID> ...`, `dumped: <N> files to <DIR>` (on `run`/`replay`/`step`/`continue`; `inspect --dump-store` prints `dumped:` in its stdout report), warnings, and errors go to stderr.
 - **Replay divergence:** If you edit a section *before* your `--until-*` cutoff, replay stops immediately with `replay diverged at record <N>` naming what the journal held vs. what the prompt produced. Move the cutoff earlier (before the edited section) and re-run `replay`.
-- **Secrets are redacted everywhere:** Gateway keys, provider API keys, `Authorization` headers, `Bearer` tokens, and common API-key prefixes are scrubbed from stderr diagnostics, `--trace`, `runs`, and `inspect` output.
+- **Secrets are redacted everywhere:** Gateway keys, Brave Search keys, provider API keys, `Authorization` headers, `Bearer` tokens, and common API-key prefixes are scrubbed from stderr diagnostics, `--trace`, `runs`, and `inspect` output.

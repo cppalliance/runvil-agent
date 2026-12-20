@@ -4,8 +4,8 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use serde_json::{Value, json};
@@ -667,9 +667,301 @@ fn end_to_end_fanout_task_breakpoint_and_time_travel_inspect() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn direct_provider_mode_runs_brave_web_search_redacts_key_and_validates_search_rps() {
+    let dir = temp_dir("direct-brave-search");
+    let prompt = dir.join("search.md");
+    let trace_path = dir.join("trace.jsonl");
+    let brave_secret = "BSA-direct-secret-brave-token-987654321";
+    let gemini_secret = "AIzaSyDirectGeminiTestSecretKey123456";
+
+    fs::write(
+        &prompt,
+        concat!(
+            "---\n",
+            "name: search\n",
+            "description: Direct provider Brave search and Gemini catalog check\n",
+            "runvil: 0\n",
+            "uses: [web]\n",
+            "models:\n",
+            "  default: { min_context: 1000000, thinking: true }\n",
+            "---\n\n",
+            "## Run\n\n",
+            "```lua\n",
+            "local cur = models.current()\n",
+            "assert(cur.context == 1048576, 'unexpected context: ' .. tostring(cur.context))\n",
+            "assert(cur.max_output == 65536, 'unexpected max_output: ' .. tostring(cur.max_output))\n",
+            "assert(cur.thinking == true, 'expected thinking=true')\n",
+            "log('note: ' .. args.text)\n",
+            "local raw = tools.call('web/search', { query = 'rust lua', count = 3 })\n",
+            "local data = json.decode(raw)\n",
+            "local hit = data.results[1]\n",
+            "return data.query .. '|' .. hit.title .. '|' .. hit.url .. '|' .. hit.site_name .. '|' .. hit.extra_snippets[1]\n",
+            "```\n",
+        ),
+    )
+    .unwrap();
+
+    let brave_server = MockBraveServer::start();
+
+    let out = bin()
+        .arg(&prompt)
+        .arg("--model")
+        .arg("gemini/gemini-2.5-pro")
+        .arg("--brave-key")
+        .arg(brave_secret)
+        .arg("--search-rps")
+        .arg("10")
+        .arg("--input")
+        .arg(format!("token={brave_secret}"))
+        .arg("--trace")
+        .arg(&trace_path)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .env("GEMINI_API_KEY", gemini_secret)
+        .env("BRAVE_API_KEY", "BSA-env-fallback-should-be-overridden")
+        .env("BRAVE_SEARCH_BASE_URL", brave_server.base_url())
+        .env_remove("RUNVIL_GATEWAY_URL")
+        .env_remove("RUNVIL_GATEWAY_API_KEY")
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "rust lua|Rust & Lua|https://docs.example.com/guide?keep=1|Example Docs|Fast embeddable scripting\n"
+    );
+
+    let (seen_path, seen_token) = brave_server.last_request();
+    assert!(seen_path.starts_with("/res/v1/web/search?"), "{seen_path}");
+    assert!(seen_path.contains("q=rust+lua"), "{seen_path}");
+    assert_eq!(seen_token, brave_secret);
+
+    let trace_text = fs::read_to_string(&trace_path).unwrap();
+    assert!(!trace_text.contains(brave_secret), "{trace_text}");
+    assert!(!trace_text.contains(gemini_secret), "{trace_text}");
+
+    // Without --brave-key or BRAVE_API_KEY, direct provider mode reports no web search.
+    let no_key = bin()
+        .arg(&prompt)
+        .arg("--model")
+        .arg("gemini/gemini-2.5-pro")
+        .arg("--input")
+        .arg("plain")
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .env("GEMINI_API_KEY", gemini_secret)
+        .env_remove("BRAVE_API_KEY")
+        .env_remove("RUNVIL_GATEWAY_URL")
+        .env_remove("RUNVIL_GATEWAY_API_KEY")
+        .output()
+        .unwrap();
+    assert_eq!(no_key.status.code(), Some(1));
+    let no_key_err = String::from_utf8(no_key.stderr).unwrap();
+    assert!(
+        no_key_err.contains("web_search: the host offers no web search right now"),
+        "{no_key_err}"
+    );
+
+    // Invalid --search-rps and RUNVIL_SEARCH_RPS fail cleanly with exit code 2.
+    let bad_cli_rps = bin()
+        .arg(&prompt)
+        .arg("--search-rps")
+        .arg("0")
+        .arg("--error-format")
+        .arg("json")
+        .output()
+        .unwrap();
+    assert_eq!(bad_cli_rps.status.code(), Some(2));
+    let bad_cli_diag =
+        serde_json::from_str::<Value>(&String::from_utf8(bad_cli_rps.stderr).unwrap()).unwrap();
+    assert_eq!(bad_cli_diag["code"], json!("cli.usage"));
+
+    let bad_env_rps = bin()
+        .arg(&prompt)
+        .arg("--offline")
+        .arg("--error-format")
+        .arg("json")
+        .env("RUNVIL_SEARCH_RPS", "abc")
+        .output()
+        .unwrap();
+    assert_eq!(bad_env_rps.status.code(), Some(2));
+    let bad_env_diag =
+        serde_json::from_str::<Value>(&String::from_utf8(bad_env_rps.stderr).unwrap()).unwrap();
+    assert_eq!(bad_env_diag["code"], json!("cli.invalid_env"));
+
+    brave_server.stop();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn keyless_loopback_gateway_supports_web_search_in_models_loop() {
+    let dir = temp_dir("keyless-gateway-search");
+    let prompt = dir.join("loop_search.md");
+    fs::write(
+        &prompt,
+        "---\n\
+         name: loop_search\n\
+         description: Keyless loopback Gateway web_search inside models.loop\n\
+         runvil: 0\n\
+         uses: [web]\n\
+         ---\n\n\
+         ## Research\n\n\
+         ```lua\n\
+         tools.offer('web/search')\n\
+         messages:user('need-web-search:runvil')\n\
+         models.loop()\n\
+         return messages[#messages].content\n\
+         ```\n",
+    )
+    .unwrap();
+
+    let server = MockGateway::start();
+    let out = bin()
+        .arg(&prompt)
+        .arg("--gateway-url")
+        .arg(server.base_url())
+        .arg("--search-rps")
+        .arg("20")
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .env_remove("RUNVIL_GATEWAY_API_KEY")
+        .env_remove("BRAVE_API_KEY")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "summary:https://runvil.dev/docs:Loopback Gateway Result\n"
+    );
+    assert_eq!(server.chat_count(), 2);
+    assert_eq!(server.search_count(), 1);
+
+    server.stop();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+struct MockBraveServer {
+    addr: std::net::SocketAddr,
+    last: Arc<Mutex<(String, String)>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockBraveServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let last = Arc::new(Mutex::new((String::new(), String::new())));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let last_bg = Arc::clone(&last);
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Ok(stream) = stream {
+                    handle_mock_brave_http(stream, &last_bg);
+                }
+            }
+        });
+
+        Self {
+            addr,
+            last,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}/res/v1", self.addr)
+    }
+
+    fn last_request(&self) -> (String, String) {
+        self.last.lock().unwrap().clone()
+    }
+
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn handle_mock_brave_http(mut stream: TcpStream, last: &Mutex<(String, String)>) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let Ok(n) = stream.read(&mut chunk) else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+
+    let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let first_line = header_str.lines().next().unwrap_or("");
+    let path = first_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+        .to_owned();
+    let token = header_str
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("x-subscription-token")
+                .then(|| v.trim().to_owned())
+        })
+        .unwrap_or_default();
+    *last.lock().unwrap() = (path.clone(), token);
+
+    if first_line.starts_with("GET /res/v1/web/search") {
+        let json_body = json!({
+            "web": {
+                "results": [{
+                    "title": "<b>Rust</b> &amp; Lua",
+                    "url": "https://docs.example.com/guide?utm_source=ads&fbclid=999&keep=1",
+                    "description": "Clean <i>description</i>",
+                    "age": "2 days ago",
+                    "profile": { "name": "Example Docs" },
+                    "extra_snippets": ["Fast <em>embeddable</em> scripting"]
+                }]
+            }
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            json_body.len(),
+            json_body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    let _ = stream
+        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+}
+
 struct MockGateway {
     addr: std::net::SocketAddr,
     chats: Arc<AtomicUsize>,
+    searches: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -679,9 +971,11 @@ impl MockGateway {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let chats = Arc::new(AtomicUsize::new(0));
+        let searches = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
 
         let chats_bg = Arc::clone(&chats);
+        let searches_bg = Arc::clone(&searches);
         let stop_bg = Arc::clone(&stop);
         let handle = thread::spawn(move || {
             for stream in listener.incoming() {
@@ -689,7 +983,7 @@ impl MockGateway {
                     break;
                 }
                 if let Ok(stream) = stream {
-                    handle_mock_http(stream, &chats_bg);
+                    handle_mock_http(stream, &chats_bg, &searches_bg);
                 }
             }
         });
@@ -697,6 +991,7 @@ impl MockGateway {
         Self {
             addr,
             chats,
+            searches,
             stop,
             handle: Some(handle),
         }
@@ -708,6 +1003,10 @@ impl MockGateway {
 
     fn chat_count(&self) -> usize {
         self.chats.load(Ordering::SeqCst)
+    }
+
+    fn search_count(&self) -> usize {
+        self.searches.load(Ordering::SeqCst)
     }
 
     fn reset_chat_count(&self) {
@@ -723,7 +1022,7 @@ impl MockGateway {
     }
 }
 
-fn handle_mock_http(mut stream: TcpStream, chats: &AtomicUsize) {
+fn handle_mock_http(mut stream: TcpStream, chats: &AtomicUsize, searches: &AtomicUsize) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -786,15 +1085,82 @@ fn handle_mock_http(mut stream: TcpStream, chats: &AtomicUsize) {
         return;
     }
 
+    if first_line.starts_with("POST /v1/tools/web_search") {
+        searches.fetch_add(1, Ordering::SeqCst);
+        let req_json = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+        let query = req_json["query"].as_str().unwrap_or("unknown");
+        let json_body = json!({
+            "query": query,
+            "results": [{
+                "title": "Loopback Gateway Result",
+                "url": "https://runvil.dev/docs",
+                "description": "Keyless loopback search hit"
+            }]
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            json_body.len(),
+            json_body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
     if first_line.starts_with("POST /v1/chat/completions") {
         let call_num = chats.fetch_add(1, Ordering::SeqCst) + 1;
         let req_json = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
-        let user_msg = req_json["messages"]
-            .as_array()
-            .and_then(|msgs| msgs.last())
-            .and_then(|m| m["content"].as_str())
-            .unwrap_or("");
-        let reply = format!("llm-{call_num}:{user_msg}");
+        let last_msg = req_json["messages"].as_array().and_then(|msgs| msgs.last());
+        let last_role = last_msg.and_then(|m| m["role"].as_str()).unwrap_or("");
+        let last_text = last_msg.and_then(|m| m["content"].as_str()).unwrap_or("");
+
+        if last_role == "user"
+            && let Some(query) = last_text.strip_prefix("need-web-search:")
+        {
+            let args_json = json!({ "query": query }).to_string();
+            let chunk1 = json!({
+                "model": "mock-model",
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_ws_1",
+                            "type": "function",
+                            "function": {
+                                "name": "web_search",
+                                "arguments": args_json
+                            }
+                        }]
+                    },
+                    "finish_reason": null
+                }]
+            });
+            let chunk2 = json!({
+                "model": "mock-model",
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }]
+            });
+            let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        }
+
+        let reply = if last_role == "tool" {
+            let tool_json = serde_json::from_str::<Value>(last_text).unwrap_or(Value::Null);
+            let hit = &tool_json["results"][0];
+            format!(
+                "summary:{}:{}",
+                hit["url"].as_str().unwrap_or(""),
+                hit["title"].as_str().unwrap_or("")
+            )
+        } else {
+            format!("llm-{call_num}:{last_text}")
+        };
         let chunk1 = json!({
             "model": "mock-model",
             "choices": [{ "index": 0, "delta": { "content": reply }, "finish_reason": null }]

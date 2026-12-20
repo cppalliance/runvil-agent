@@ -9,8 +9,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use harness_client::{
-    ALL_PROVIDERS, DirectBroker, DirectClient, GatewayBroker, TokioTimer,
-    provide_gateway_resources, resolve_model_slug,
+    ALL_PROVIDERS, DEFAULT_BRAVE_BASE_URL, DirectBroker, DirectClient, GatewayBroker, RateLimit,
+    TokioTimer, WebSearchResource, provide_web_search, resolve_model_slug,
 };
 use runvil::effect::Round;
 use runvil::harness::{
@@ -70,6 +70,8 @@ pub struct RunConfig {
     pub workdir: Option<PathBuf>,
     pub gateway_url: Option<String>,
     pub gateway_key: Option<String>,
+    pub brave_key: Option<String>,
+    pub search_rps: Option<f64>,
     pub model: Option<String>,
     pub timeout_secs: Option<u64>,
     pub journal: Option<PathBuf>,
@@ -130,7 +132,11 @@ struct LoadedPluginInfo {
 }
 
 pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
-    let mut redactor = initial_redactor(config.gateway_key.as_deref());
+    let mut redactor = initial_redactor(config.gateway_key.as_deref(), config.brave_key.as_deref());
+    let search_rps = resolve_search_rps(config.search_rps).map_err(|diagnostic| RunFailure {
+        diagnostic,
+        redactor: redactor.clone(),
+    })?;
 
     let discovery = AgentPromptFinder::discover(&config.prompt, &config.include_dirs).map_err(
         |diagnostic| RunFailure {
@@ -250,9 +256,9 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
         journal_session = Some(session);
     }
 
-    let gateway_cell = Arc::new(OnceLock::<(GatewayEndpoint, SecretString)>::new());
+    let web_search_cell = Arc::new(OnceLock::<WebSearchResource>::new());
     let resources =
-        build_resources(Arc::clone(&gateway_cell)).map_err(|diagnostic| RunFailure {
+        build_resources(Arc::clone(&web_search_cell)).map_err(|diagnostic| RunFailure {
             diagnostic,
             redactor: redactor.clone(),
         })?;
@@ -436,6 +442,23 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
                 });
             }
         };
+        let brave_resource = match resolve_brave_web_search(
+            config.brave_key.as_deref(),
+            search_rps,
+            &mut redactor,
+        ) {
+            Ok(resource) => resource,
+            Err(diagnostic) => {
+                let _ = tokio::task::spawn_blocking(move || drop(host)).await;
+                return Err(RunFailure {
+                    diagnostic,
+                    redactor,
+                });
+            }
+        };
+        if let Some(resource) = brave_resource {
+            let _ = web_search_cell.set(resource);
+        }
         let model_id = client.model_id().clone();
         let broker: Arc<dyn InferenceBroker> = Arc::new(DirectBroker::new(client));
         (broker, Some(model_id), Some(spec.base_url.to_owned()))
@@ -478,8 +501,27 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
             };
         if let Some(key) = &resolved.api_key {
             redactor.add_secret(key.expose_secret());
-            let _ = gateway_cell.set((resolved.endpoint.clone(), key.clone()));
         }
+        let mut search_resource =
+            WebSearchResource::gateway(&resolved.endpoint, resolved.api_key.clone());
+        if let Some(rps) = search_rps {
+            search_resource = match search_resource.with_max_rps(rps) {
+                Ok(resource) => resource,
+                Err(error) => {
+                    let _ = tokio::task::spawn_blocking(move || drop(host)).await;
+                    return Err(RunFailure {
+                        diagnostic: Diagnostic::new(
+                            EXIT_USAGE_OR_CHECK,
+                            "cli.usage",
+                            error.message,
+                            "Pass a positive finite number of requests per second via `--search-rps` or `RUNVIL_SEARCH_RPS`.",
+                        ),
+                        redactor,
+                    });
+                }
+            };
+        }
+        let _ = web_search_cell.set(search_resource);
         let url = resolved.endpoint.url().to_owned();
         let broker: Arc<dyn InferenceBroker> = match &resolved.api_key {
             Some(key) => Arc::new(GatewayBroker::new(resolved.endpoint.clone(), key.clone())),
@@ -808,24 +850,144 @@ fn resolve_direct_provider(
     })
 }
 
-pub fn env_redactor(cli_key: Option<&str>) -> Redactor {
-    initial_redactor(cli_key)
+pub fn env_redactor(gateway_key: Option<&str>, brave_key: Option<&str>) -> Redactor {
+    initial_redactor(gateway_key, brave_key)
 }
 
-fn initial_redactor(cli_key: Option<&str>) -> Redactor {
+fn initial_redactor(gateway_key: Option<&str>, brave_key: Option<&str>) -> Redactor {
+    initial_redactor_with(gateway_key, brave_key, non_empty_env)
+}
+
+fn initial_redactor_with(
+    gateway_key: Option<&str>,
+    brave_key: Option<&str>,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Redactor {
     let mut secrets = Vec::new();
-    if let Some(key) = cli_key {
+    if let Some(key) = gateway_key {
         secrets.push(key.to_owned());
     }
-    if let Some(env_key) = non_empty_env("RUNVIL_GATEWAY_API_KEY") {
+    if let Some(key) = brave_key {
+        secrets.push(key.to_owned());
+    }
+    if let Some(env_key) = get_env("RUNVIL_GATEWAY_API_KEY") {
         secrets.push(env_key);
     }
+    if let Some(brave_env_key) = get_env("BRAVE_API_KEY") {
+        secrets.push(brave_env_key);
+    }
     for spec in ALL_PROVIDERS {
-        if let Some(provider_key) = non_empty_env(spec.key_env) {
+        if let Some(provider_key) = get_env(spec.key_env) {
             secrets.push(provider_key);
         }
     }
     Redactor::new(secrets)
+}
+
+fn resolve_search_rps(cli_rps: Option<f64>) -> Result<Option<f64>, Diagnostic> {
+    resolve_search_rps_with(cli_rps, non_empty_env)
+}
+
+fn resolve_search_rps_with(
+    cli_rps: Option<f64>,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<f64>, Diagnostic> {
+    if let Some(rps) = cli_rps {
+        RateLimit::per_second(rps).map_err(|_| {
+            Diagnostic::new(
+                EXIT_USAGE_OR_CHECK,
+                "cli.usage",
+                format!("invalid --search-rps value: {rps:?} (must be a positive finite number)"),
+                "Pass a positive finite number of requests per second, such as `--search-rps 1` or `--search-rps 0.5`.",
+            )
+        })?;
+        return Ok(Some(rps));
+    }
+    let Some(raw) = get_env("RUNVIL_SEARCH_RPS") else {
+        return Ok(None);
+    };
+    let parsed = raw.parse::<f64>().ok().filter(|rps| rps.is_finite());
+    let Some(rps) = parsed else {
+        return Err(Diagnostic::new(
+            EXIT_USAGE_OR_CHECK,
+            "cli.invalid_env",
+            format!("invalid RUNVIL_SEARCH_RPS value: {raw:?} (must be a positive finite number)"),
+            "Set `RUNVIL_SEARCH_RPS` to a positive finite number such as `1` or `0.5`, pass `--search-rps <RPS>` to override it, or unset `RUNVIL_SEARCH_RPS`.",
+        ));
+    };
+    if rps <= 0.0 {
+        return Err(Diagnostic::new(
+            EXIT_USAGE_OR_CHECK,
+            "cli.invalid_env",
+            format!("RUNVIL_SEARCH_RPS must be greater than 0, got {raw:?}"),
+            "Set `RUNVIL_SEARCH_RPS` to a positive finite number such as `1` or `0.5`, pass `--search-rps <RPS>` to override it, or unset `RUNVIL_SEARCH_RPS`.",
+        ));
+    }
+    RateLimit::per_second(rps).map_err(|_| {
+        Diagnostic::new(
+            EXIT_USAGE_OR_CHECK,
+            "cli.invalid_env",
+            format!("RUNVIL_SEARCH_RPS value out of range: {raw:?}"),
+            "Set `RUNVIL_SEARCH_RPS` to a positive finite number such as `1` or `0.5`, pass `--search-rps <RPS>` to override it, or unset `RUNVIL_SEARCH_RPS`.",
+        )
+    })?;
+    Ok(Some(rps))
+}
+
+fn resolve_brave_web_search(
+    cli_brave_key: Option<&str>,
+    search_rps: Option<f64>,
+    redactor: &mut Redactor,
+) -> Result<Option<WebSearchResource>, Diagnostic> {
+    resolve_brave_web_search_with(cli_brave_key, search_rps, redactor, non_empty_env)
+}
+
+fn resolve_brave_web_search_with(
+    cli_brave_key: Option<&str>,
+    search_rps: Option<f64>,
+    redactor: &mut Redactor,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<WebSearchResource>, Diagnostic> {
+    let raw_key = match cli_brave_key {
+        Some(key) => Some(key.to_owned()),
+        None => get_env("BRAVE_API_KEY"),
+    };
+    let Some(raw_key) = raw_key else {
+        return Ok(None);
+    };
+    let secret = SecretString::new(raw_key).map_err(|error| {
+        Diagnostic::new(
+            EXIT_GATEWAY,
+            "provider.auth_failed",
+            error.message,
+            "Pass a non-empty Brave Search API key after `--brave-key` or set `BRAVE_API_KEY`.",
+        )
+    })?;
+    redactor.add_secret(secret.expose_secret());
+    let mut resource = WebSearchResource::brave(secret);
+    if let Some(base_url) = get_env("BRAVE_SEARCH_BASE_URL") {
+        resource = resource.with_base_url(&base_url).map_err(|error| {
+            Diagnostic::new(
+                EXIT_GATEWAY,
+                "provider.config",
+                format!("invalid BRAVE_SEARCH_BASE_URL: {}", error.message),
+                format!(
+                    "Set `BRAVE_SEARCH_BASE_URL` to a valid http(s) URL such as `{DEFAULT_BRAVE_BASE_URL}`, or unset `BRAVE_SEARCH_BASE_URL`."
+                ),
+            )
+        })?;
+    }
+    if let Some(rps) = search_rps {
+        resource = resource.with_max_rps(rps).map_err(|error| {
+            Diagnostic::new(
+                EXIT_USAGE_OR_CHECK,
+                "cli.usage",
+                error.message,
+                "Pass a positive finite number of requests per second via `--search-rps` or `RUNVIL_SEARCH_RPS`.",
+            )
+        })?;
+    }
+    Ok(Some(resource))
 }
 
 async fn resolve_gateway(
@@ -910,16 +1072,16 @@ async fn resolve_gateway(
 }
 
 fn build_resources(
-    gateway_cell: Arc<OnceLock<(GatewayEndpoint, SecretString)>>,
+    web_search_cell: Arc<OnceLock<WebSearchResource>>,
 ) -> Result<HostResources, Diagnostic> {
     let mut resources = HostResources::new();
-    provide_gateway_resources(&mut resources, move || gateway_cell.get().cloned()).map_err(
+    provide_web_search(&mut resources, move || web_search_cell.get().cloned()).map_err(
         |error| {
             Diagnostic::new(
                 EXIT_PLUGIN,
                 "plugin.resources_failed",
                 error.message,
-                "Check Gateway configuration and plugin resource bindings.",
+                "Check web search configuration and plugin resource bindings.",
             )
         },
     )?;
@@ -1330,6 +1492,8 @@ mod tests {
             workdir: None,
             gateway_url: None,
             gateway_key: None,
+            brave_key: None,
+            search_rps: None,
             model: None,
             timeout_secs: None,
             journal: None,
@@ -1366,6 +1530,8 @@ mod tests {
             workdir: None,
             gateway_url: None,
             gateway_key: None,
+            brave_key: None,
+            search_rps: None,
             model: None,
             timeout_secs: None,
             journal: None,
@@ -1433,6 +1599,8 @@ mod tests {
             workdir: None,
             gateway_url: None,
             gateway_key: None,
+            brave_key: None,
+            search_rps: None,
             model: None,
             timeout_secs: None,
             journal: None,
@@ -1495,6 +1663,8 @@ mod tests {
             workdir: Some(workdir),
             gateway_url: None,
             gateway_key: Some(String::from("super-secret-key-xyz")),
+            brave_key: None,
+            search_rps: None,
             model: None,
             timeout_secs: None,
             journal: None,
@@ -1563,6 +1733,8 @@ mod tests {
             workdir: None,
             gateway_url: None,
             gateway_key: None,
+            brave_key: None,
+            search_rps: None,
             model: None,
             timeout_secs: None,
             journal: None,
@@ -1634,6 +1806,8 @@ mod tests {
             workdir: None,
             gateway_url: None,
             gateway_key: None,
+            brave_key: None,
+            search_rps: None,
             model: None,
             timeout_secs: None,
             journal: Some(journal_path.clone()),
@@ -1691,6 +1865,8 @@ mod tests {
             workdir: None,
             gateway_url: None,
             gateway_key: None,
+            brave_key: None,
+            search_rps: None,
             model: None,
             timeout_secs: None,
             journal: Some(journal_path),
@@ -1722,6 +1898,151 @@ mod tests {
             fs::read_to_string(dump_dir.join("store/0/s3.md")).unwrap(),
             "stage-1-ok+stage-2+EDITED-3"
         );
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn validates_search_rps_from_cli_and_env_with_exit_code_2() {
+        assert_eq!(resolve_search_rps_with(None, |_| None).unwrap(), None);
+        assert_eq!(
+            resolve_search_rps_with(None, |k| {
+                (k == "RUNVIL_SEARCH_RPS").then(|| String::from("0.5"))
+            })
+            .unwrap(),
+            Some(0.5)
+        );
+        // CLI --search-rps overrides RUNVIL_SEARCH_RPS even when env holds an invalid value.
+        assert_eq!(
+            resolve_search_rps_with(Some(2.0), |k| {
+                (k == "RUNVIL_SEARCH_RPS").then(|| String::from("0"))
+            })
+            .unwrap(),
+            Some(2.0)
+        );
+
+        for bad_cli in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let diag = resolve_search_rps_with(Some(bad_cli), |_| None).unwrap_err();
+            assert_eq!(diag.exit_code(), EXIT_USAGE_OR_CHECK);
+            assert_eq!(diag.code(), "cli.usage");
+        }
+
+        for bad_env in ["0", "-1", "NaN", "inf", "abc", "1e300", "1e-300"] {
+            let diag = resolve_search_rps_with(None, |k| {
+                (k == "RUNVIL_SEARCH_RPS").then(|| String::from(bad_env))
+            })
+            .unwrap_err();
+            assert_eq!(diag.exit_code(), EXIT_USAGE_OR_CHECK, "env={bad_env}");
+            assert_eq!(diag.code(), "cli.invalid_env", "env={bad_env}");
+        }
+    }
+
+    #[test]
+    fn resolves_brave_web_search_and_redacts_cli_and_env_secrets() {
+        let env_red = initial_redactor_with(None, Some("cli-brave-tok-1"), |k| match k {
+            "BRAVE_API_KEY" => Some(String::from("env-brave-tok-2")),
+            _ => None,
+        });
+        assert_eq!(
+            env_red.redact_str("cli=cli-brave-tok-1 env=env-brave-tok-2"),
+            "cli=[REDACTED] env=[REDACTED]"
+        );
+
+        let mut redactor = Redactor::default();
+        assert!(
+            resolve_brave_web_search_with(None, None, &mut redactor, |_| None)
+                .unwrap()
+                .is_none()
+        );
+
+        let resource = resolve_brave_web_search_with(
+            Some("override-brave-key-99"),
+            Some(3.0),
+            &mut redactor,
+            |k| match k {
+                "BRAVE_API_KEY" => Some(String::from("ignored-env-brave-key")),
+                "BRAVE_SEARCH_BASE_URL" => Some(String::from("http://127.0.0.1:18080/res/v1/")),
+                _ => None,
+            },
+        )
+        .unwrap()
+        .expect("expected brave resource");
+        assert!(resource.is_brave());
+        assert_eq!(
+            redactor.redact_str("leaked override-brave-key-99!"),
+            "leaked [REDACTED]!"
+        );
+        let serialized = serde_json::to_value(&resource).unwrap();
+        assert_eq!(serialized["version"], json!(1));
+        assert_eq!(serialized["provider"], json!("brave"));
+        assert_eq!(
+            serialized["base_url"],
+            json!("http://127.0.0.1:18080/res/v1")
+        );
+        assert_eq!(serialized["api_key"], json!("override-brave-key-99"));
+        assert_eq!(serialized["max_rps"], json!(3.0));
+
+        let bad_base = resolve_brave_web_search_with(Some("key"), None, &mut redactor, |k| {
+            (k == "BRAVE_SEARCH_BASE_URL").then(|| String::from("ftp://bad.example.com"))
+        })
+        .unwrap_err();
+        assert_eq!(bad_base.exit_code(), EXIT_GATEWAY);
+        assert_eq!(bad_base.code(), "provider.config");
+    }
+
+    #[tokio::test]
+    async fn offline_mode_keeps_web_search_disabled_and_redacts_brave_key_in_trace() {
+        let dir = temp_dir("offline-no-search");
+        let prompt = dir.join("offline_search.md");
+        let trace_path = dir.join("trace.jsonl");
+        let secret = "offline-brave-secret-token-777";
+        fs::write(
+            &prompt,
+            format!(
+                "---\nname: offline_search\ndescription: Offline search\nrunvil: 0\nuses: [web]\n---\n\n\
+                 ## Run\n\n```lua\nlog('using {secret}')\nlocal ok, err = pcall(tools.call, 'web/search', {{ query = 'rust' }})\nassert(not ok)\nreturn tostring(err)\n```\n"
+            ),
+        )
+        .unwrap();
+
+        let outcome = execute(RunConfig {
+            prompt,
+            input: None,
+            output: None,
+            include_dirs: Vec::new(),
+            plugins: Vec::new(),
+            no_user_plugins: true,
+            no_system_plugins: true,
+            no_default_plugins: false,
+            check: false,
+            offline: true,
+            trace: Some(TraceTarget::File(trace_path.clone())),
+            workdir: None,
+            gateway_url: None,
+            gateway_key: None,
+            brave_key: Some(String::from(secret)),
+            search_rps: Some(5.0),
+            model: None,
+            timeout_secs: None,
+            journal: None,
+            stop: None,
+            task_id: None,
+            dump_store: None,
+            replay: None,
+        })
+        .await
+        .unwrap();
+
+        let RunOutcome::Completed { output, .. } = outcome else {
+            panic!("expected Completed");
+        };
+        let text = output.unwrap();
+        assert!(
+            text.contains("web_search: the host offers no web search right now"),
+            "{text}"
+        );
+        let trace_text = fs::read_to_string(&trace_path).unwrap();
+        assert!(!trace_text.contains(secret), "{trace_text}");
 
         fs::remove_dir_all(dir).unwrap();
     }

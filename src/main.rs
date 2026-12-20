@@ -26,7 +26,7 @@ async fn main() -> ExitCode {
     let outcome = match cli::parse(env::args().skip(1)) {
         Ok(outcome) => outcome,
         Err(error) => {
-            let redactor = Redactor::default();
+            let redactor = runner::env_redactor(None, None);
             let diag = Diagnostic::from_cli_error(&error);
             eprintln!("{}", diag.render(error.error_format, &redactor));
             if error.error_format == ErrorFormat::Text {
@@ -43,7 +43,7 @@ async fn main() -> ExitCode {
         }
         ParseOutcome::Runs(args) => {
             let error_format = args.error_format;
-            let redactor = runner::env_redactor(None);
+            let redactor = runner::env_redactor(None, None);
             match inspect::run_list(args, &redactor).await {
                 Ok(text) => emit_stdout(&text, error_format),
                 Err(diag) => {
@@ -54,7 +54,7 @@ async fn main() -> ExitCode {
         }
         ParseOutcome::Inspect(args) => {
             let error_format = args.error_format;
-            let redactor = runner::env_redactor(None);
+            let redactor = runner::env_redactor(None, None);
             match inspect::run_inspect(args, &redactor).await {
                 Ok(text) => emit_stdout(&text, error_format),
                 Err(diag) => {
@@ -81,6 +81,8 @@ async fn main() -> ExitCode {
                 workdir: cli_args.workdir,
                 gateway_url: cli_args.gateway_url,
                 gateway_key: cli_args.gateway_key,
+                brave_key: cli_args.brave_key,
+                search_rps: cli_args.search_rps,
                 model: cli_args.model,
                 timeout_secs: cli_args.timeout_secs,
                 journal: cli_args.journal,
@@ -96,7 +98,7 @@ async fn main() -> ExitCode {
 
 async fn run_replay(args: ReplayArgs) -> ExitCode {
     let error_format = args.error_format;
-    let redactor = runner::env_redactor(args.gateway_key.as_deref());
+    let redactor = runner::env_redactor(args.gateway_key.as_deref(), args.brave_key.as_deref());
     let journal_path = inspect::resolve_journal_path(args.journal.as_ref());
 
     let journal = match runvil_journal::Journal::open_existing(&journal_path).await {
@@ -173,6 +175,8 @@ async fn run_replay(args: ReplayArgs) -> ExitCode {
         workdir: args.workdir,
         gateway_url: args.gateway_url,
         gateway_key: args.gateway_key,
+        brave_key: args.brave_key,
+        search_rps: args.search_rps,
         model,
         timeout_secs: args.timeout_secs,
         journal: Some(journal_path),
