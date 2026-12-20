@@ -16,7 +16,7 @@ use crate::diagnostics::{Diagnostic, EXIT_RUNTIME, EXIT_USAGE_OR_CHECK};
 use crate::redact::Redactor;
 use crate::runner::{RunConfig, RunOutcome};
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let cli_args = match cli::parse(env::args().skip(1)) {
         Ok(ParseOutcome::Help) => {
