@@ -775,12 +775,22 @@ local function trim(s) return (s:match("^%s*(.-)%s*$")) end
 
 local clusters, by_name = {}, {}
 for _, item in ipairs(prompt.section("The Six Clusters", "list").items) do
-  local name, question = item:match("^%*%*([^%*]+)%*%*%s*%-%s*(.+)$")
-  assert(name and question, "malformed cluster item: " .. item)
-  name, question = trim(name), trim(question)
-  assert(#name > 0 and #question > 0, "empty cluster field: " .. item)
+  local name, rest = item:match("^%*%*([^%*]+)%*%*%s*%-%s*(.+)$")
+  assert(name and rest, "malformed cluster item: " .. item)
+  local question, test_q = rest:match("^(.-)%s*%*%*Test:%*%*%s*(.+)$")
+  assert(question and test_q, "cluster missing **Test:** " .. item)
+  name, question, test_q = trim(name), trim(question), trim(test_q)
+  assert(
+    #name > 0 and #question > 0 and #test_q > 0,
+    "empty cluster field: " .. item
+  )
   assert(not by_name[name], "duplicate cluster: " .. name)
-  local c = { name = name, tests = json.array(), question = question }
+  local c = {
+    name = name,
+    question = question,
+    test = test_q,
+    tests = json.array(),
+  }
   clusters[#clusters + 1] = c
   by_name[name] = c
 end
@@ -841,12 +851,14 @@ return { clusters = clusters, diagnostics = diagnostics }
 
 ### The Six Clusters
 
-1. **Information and Detection** - can participants see what is happening?
-2. **Power and Governance** - who steers, is it legitimate?
-3. **Sustainability** - is the subject consuming more than it replaces?
-4. **Market Structure** - what does the competitive structure produce?
-5. **External Exposure** - what could disrupt from outside?
-6. **Institutional Form** - is the form functional or ceremonial?
+When assigning a dynamic diagnostic to a cluster, evaluate items 1 through 6 in strict order and stop at the **first** cluster whose **Test** answers YES; if all 6 answer NO, assign `unclustered`.
+
+1. **External Exposure** - What could disrupt the subject from outside? **Test:** Does this test primarily examine forces outside the subject's direct control (states, sanctions, export controls, armed conflict, political constituency, upstream supply nodes, discretionary third-party gatekeepers/platforms, or external reputational contagion)?
+2. **Market Structure** - What does the competitive structure produce? **Test:** Does this test primarily examine competition, pricing, bundling, switching costs, network effects, two-sided markets, scale economics, vertical integration, auctions/bidding, capacity rationing, or technology disruption?
+3. **Sustainability** - Is the subject consuming more than it replaces? **Test:** Does this test primarily examine long-run stock-and-flow replacement (subsidies, capital or reserve depletion, physical resource scarcity, talent inflow, demographic cliffs, or non-transferable tacit knowledge)?
+4. **Power and Governance** - Who steers, and is that power legitimate? **Test:** Does this test primarily examine central steering authority, adaptive leadership, succession, revocable vs. owned power, legitimacy, prestige allocation, mission alignment, or regulatory capture?
+5. **Information and Detection** - Can participants see what is happening? **Test:** Does this test primarily examine information flow, observability, adverse selection, principal-agent monitoring, metric distortion, or independent self-correction feedback loops?
+6. **Institutional Form** - Is the institutional form functional or ceremonial? **Test:** Does this test primarily examine whether the subject's core niche, social technologies, ecosystem role, imitation of a predecessor, or active maintenance is genuinely functional versus ceremonial?
 
 ### Tests
 
