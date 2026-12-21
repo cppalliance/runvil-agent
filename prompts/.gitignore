@@ -1,3 +1,7 @@
-# Local runvil-agent run artifacts (journals, store dumps, previews)
+# Local runvil-agent run artifacts (journals, store dumps, previews, adhoc probes)
 _work/
 .runvil/
+*.db
+*.db-lck
+*.db-shm
+*.db-wal
