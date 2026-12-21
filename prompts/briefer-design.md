@@ -35,7 +35,7 @@ We build and lock down one pipeline section (or cohesive group) at a time, testi
 
 - **Input:** `args.text` (single freeform string).
 - **Guidance interaction:** Extracts raw `var.guidance` (explicit instructions, focus areas, files, URLs, comparisons, scope notes, ignoring polite filler) first, then extracts canonical proper name `var.entity` (preserving action-word names like `Jump Trading`).
-- **Mechanics:** Single `set_intake` adhoc tool calling `models.stop()` (1 LLM round).
+- **Mechanics:** Loads `require("/Great Founder Theory")` into `var.clusters` and `var.diagnostics` at run start (fail-fast validation before any LLM call), then runs a single `set_intake` adhoc tool calling `models.stop()` (1 LLM round).
 
 ## Disambiguate (`## Disambiguate` -> `### Entity Types`)
 
@@ -92,3 +92,8 @@ We build and lock down one pipeline section (or cohesive group) at a time, testi
   - `record_evidence` parses inline links with Lua's balanced-parentheses matcher `%[([^%]]+)%](%b())`, scrubs via `urls.canonical` + `urls.is_public_web`, and rejects unobserved/mistyped URLs not present in `known_urls`.
   - `set_market_structure` enforces both Markdown-derived JSON Schema `enum`s and stores separate validated fields in `var` (`var.market_structure`, `var.structure_justification`, `var.operating_mechanism`, `var.mechanism_justification`, `var.overview`) so downstream Lua can branch directly with `if var.market_structure == ...` and `evidence.md` displays a fresh verified `Overview` instead of a stale Step-2 `Baseline`.
   - Assembles the single self-contained **`evidence.md`** file in `store` (header + 7 numbered category sections + deduplicated `## Source Log`).
+
+## Great Founder Theory (`## Great Founder Theory` -> `### The Six Clusters` + `### Tests`)
+
+- **Placement:** Sits at the very bottom of `briefer.md` (after `## Output` and `## Lib`) so the top-level walk stops at `## Output`'s `return` while readers scrolling to the bottom see the full 45-test battery immediately.
+- **Mechanics:** Loaded once in the Preamble via `require("/Great Founder Theory")` into `var.clusters` (6 clusters with `name`, `tests`, `question`) and `var.diagnostics` (45 tests with `id`, `name`, `cluster`, `cite`, `when`, `how`, and optional `gap`). Enforces strict bidirectional cluster-to-test consistency assertions before any LLM call runs.

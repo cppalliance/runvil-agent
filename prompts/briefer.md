@@ -28,7 +28,11 @@ Do not invent facts or instructions absent from the request.
 Request: {{ args.text }}
 
 ```lua
--- Record entity and raw guidance in one round via models.stop().
+-- Load Great Founder Theory battery, then record entity and raw guidance.
+local gft = require("/Great Founder Theory")
+var.clusters = gft.clusters
+var.diagnostics = gft.diagnostics
+
 tools.offer(tools.adhoc({
   name = "set_intake",
   description = "Record parsed guidance and canonical subject entity",
@@ -758,3 +762,455 @@ end
 
 return M
 ```
+
+## Great Founder Theory
+
+*Canonical 45-test Great Founder Theory diagnostic battery and six-cluster map kept in Markdown prose, loaded via `require("/Great Founder Theory")` into `var.clusters` and `var.diagnostics` (placed after `## Output`'s `return` so the top-level walk never executes it).*
+
+---
+
+```lua
+-- Parse ### The Six Clusters and ### Tests into validated tables.
+local function trim(s) return (s:match("^%s*(.-)%s*$")) end
+
+local clusters, seen_cluster = {}, {}
+for _, item in ipairs(prompt.section("The Six Clusters", "list").items) do
+  local name, id_list, question = item:match(
+    "^%*%*([^%*]+)%*%*%s*%(([%d,%s]+)%)%s*%-%s*(.+)$"
+  )
+  assert(name and question, "malformed cluster item: " .. item)
+  name, question = trim(name), trim(question)
+  assert(#name > 0 and #question > 0, "empty cluster field: " .. item)
+  assert(not seen_cluster[name], "duplicate cluster: " .. name)
+  seen_cluster[name] = true
+  local tests = {}
+  for tok in (id_list .. ","):gmatch("([^,]*),") do
+    local id = tonumber(tok:match("^%s*(%d+)%s*$"))
+    assert(id and math.type(id) == "integer", "bad cluster test id: " .. tok)
+    tests[#tests + 1] = id
+  end
+  assert(#tests > 0, "cluster has no tests: " .. name)
+  clusters[#clusters + 1] = {
+    name = name, tests = tests, question = question,
+  }
+end
+assert(#clusters == 6, "expected 6 clusters, got " .. #clusters)
+
+local allowed = {
+  cluster = true, cite = true, when = true, how = true, gap = true,
+}
+local required = { "cluster", "cite", "when", "how" }
+local blocks = markdown.parse(prompt.section("Tests"))
+assert(
+  #blocks > 0 and #blocks % 2 == 0,
+  "Tests must be prose/list pairs, got " .. #blocks .. " blocks"
+)
+
+local diagnostics, diag_count = {}, 0
+for i = 1, #blocks, 2 do
+  local head, list = blocks[i], blocks[i + 1]
+  assert(
+    head.kind == "prose" and list.kind == "list" and not list.ordered,
+    "Tests pair #" .. ((i + 1) // 2) .. " must be prose + bullet list"
+  )
+  local num_s, name = trim(head.text):match("^%*%*(%d+)%.%s+(.-)%*%*$")
+  local id = tonumber(num_s)
+  name = name and trim(name) or ""
+  assert(
+    id and math.type(id) == "integer" and id >= 1 and id <= 45 and #name > 0,
+    "malformed test header: " .. head.text
+  )
+  assert(diagnostics[id] == nil, "duplicate test id: " .. id)
+  local entry = { id = id, name = name }
+  for _, item in ipairs(list.items) do
+    local k, v = item:match("^%*%*([A-Za-z]+):%*%*%s+(.-)%s*$")
+    assert(k and #v > 0, "malformed field in test #" .. id .. ": " .. item)
+    local key = k:lower()
+    assert(allowed[key], "unexpected field '" .. key .. "' in test #" .. id)
+    assert(entry[key] == nil, "duplicate field '" .. key .. "' in test #" .. id)
+    entry[key] = v
+  end
+  for _, req in ipairs(required) do
+    assert(entry[req] and #entry[req] > 0, "missing '" .. req .. "' in #" .. id)
+  end
+  diagnostics[id] = entry
+  diag_count = diag_count + 1
+end
+assert(diag_count == 45, "expected 45 diagnostics, got " .. diag_count)
+for i = 1, 45 do
+  assert(diagnostics[i] ~= nil, "missing diagnostic #" .. i)
+end
+
+local mapped, mapped_count = {}, 0
+for _, c in ipairs(clusters) do
+  for _, id in ipairs(c.tests) do
+    local d = assert(
+      diagnostics[id],
+      "cluster '" .. c.name .. "' cites missing test #" .. id
+    )
+    assert(not mapped[id], "test #" .. id .. " appears in multiple clusters")
+    assert(
+      d.cluster == c.name,
+      string.format(
+        "cluster mismatch on test #%d: list='%s', test='%s'",
+        id, c.name, d.cluster
+      )
+    )
+    mapped[id] = c.name
+    mapped_count = mapped_count + 1
+  end
+end
+assert(mapped_count == 45, "expected 45 mapped tests, got " .. mapped_count)
+
+return { clusters = clusters, diagnostics = diagnostics }
+```
+
+### The Six Clusters
+
+1. **Information and Detection** (14, 17, 22, 23, 27) - can participants see what is happening?
+2. **Power and Governance** (1, 4, 5, 11, 12, 13, 18) - who steers, is it legitimate?
+3. **Sustainability** (6, 15, 26, 33, 34, 35, 41) - is the subject consuming more than it replaces?
+4. **Market Structure** (16, 19, 20, 21, 24, 28, 29, 30, 31, 32, 42) - what does the competitive structure produce?
+5. **External Exposure** (25, 36, 37, 38, 39, 40, 43, 44, 45) - what could disrupt from outside?
+6. **Institutional Form** (2, 3, 7, 8, 9, 10) - is the form functional or ceremonial?
+
+### Tests
+
+**1. Live Player**
+
+- **Cluster:** Power and Governance
+- **Cite:** Burja, S. "Great Founder Theory." Manuscript, 2020.
+- **When:** the subject has or could have a central decision-maker, steering body, or coordinating actor
+- **How:** identify the central power; determine whether the subject has done something outside its expected domain or adapted to a novel situation in a novel way in the last three years; bureaucratized repetition does not count
+- **Gap:** does not evaluate whether participants outside the central power develop learned helplessness - deferring judgment and initiative because the live player monopolizes adaptive capacity
+
+**2. Niche**
+
+- **Cluster:** Institutional Form
+- **Cite:** Hannan, M.T. and Freeman, J. "The Population Ecology of Organizations." *American Journal of Sociology* 82(5):929-964, 1977.
+- **When:** always
+- **How:** identify stated function; ask if this subject vanished, who would notice within six months; if only its members, the niche is not real
+
+**3. Social Technology**
+
+- **Cluster:** Institutional Form
+- **Cite:** Burja, S. "Great Founder Theory." Manuscript, 2020.
+- **When:** the subject has coordination mechanisms, decision-making processes, or norms governing participant behavior
+- **How:** identify key social technologies; for each, determine if documented, current, and understood by practitioners; look for ceremonies performed without understanding
+- **Gap:** does not evaluate whether practitioners who perform ceremonies without understanding believe the ceremonies are functional - whether the gap between form and understanding is visible to participants
+
+**4. Succession**
+
+- **Cluster:** Power and Governance
+- **Cite:** Weber, M. *Economy and Society.* University of California Press, 1978.
+- **When:** the subject depends on specific irreplaceable people, knowledge holders, or nodes whose departure would degrade function
+- **How:** identify founder or central power; determine if skill has transferred and if power is structured so a successor can pilot; if the founder holds all key relationships personally, skill succession has not occurred
+- **Gap:** does not evaluate whether the knowledge required for succession is actually transmissible or whether it exists only as embodied judgment that resists formalization
+
+**5. Power Source**
+
+- **Cluster:** Power and Governance
+- **Cite:** Grossman, S.J. and Hart, O.D. "The Costs and Benefits of Ownership." *Journal of Political Economy* 94(4):691-719, 1986.
+- **When:** the subject exercises power or depends on power from external parties
+- **How:** list sources of power; for each, determine if revocable by an external party; assess the owned-to-borrowed ratio
+- **Gap:** does not evaluate the speed and severity of capability loss when borrowed power is revoked - whether the subject can maintain function during the transition or collapses immediately (medium)
+
+**6. Intellectual Dark Matter**
+
+- **Cluster:** Sustainability
+- **Cite:** Polanyi, M. *The Tacit Dimension.* University of Chicago Press, 1966.
+- **When:** the subject's function depends on knowledge that is not fully documented or transferable
+- **How:** identify three most critical processes; for each, ask if the designer left tomorrow, could someone maintain it from documentation alone
+- **Gap:** does not evaluate whether practitioners who carry tacit knowledge recognize its non-transferability or assume documentation is adequate - whether the organization discovers the knowledge gap only after departure
+
+**7. Functionality**
+
+- **Cluster:** Institutional Form
+- **Cite:** North, D.C. *Institutions, Institutional Change and Economic Performance.* Cambridge University Press, 1990.
+- **When:** the subject claims to produce something that can be compared against what it actually produces
+- **How:** identify stated output; identify actual output; compare; if primary activity is maintaining its own existence, it is non-functional
+- **Gap:** does not evaluate whether participants within a non-functional institution recognize the gap between stated and actual output or have rationalized the gap as the institution's real purpose
+
+**8. Ecosystem Position**
+
+- **Cluster:** Institutional Form
+- **Cite:** Pfeffer, J. and Salancik, G.R. *The External Control of Organizations.* Harper & Row, 1978.
+- **When:** the subject exists within an ecosystem of interdependent entities
+- **How:** map dependencies; determine if net provider or net consumer; assess what would cascade if the subject disappeared
+
+**9. Imitation Distance**
+
+- **Cluster:** Institutional Form
+- **Cite:** Burja, S. "Great Founder Theory." Manuscript, 2020.
+- **When:** the subject is modeled on or descends from another entity or design
+- **How:** identify the original model; determine if the subject copied generating principles or only external forms; each generation removed from the original loses understanding
+- **Gap:** does not evaluate whether the subject recognizes its own imitation distance or believes it has captured the original's generating principles
+
+**10. Entropy Resistance**
+
+- **Cluster:** Institutional Form
+- **Cite:** Katz, D. and Kahn, R.L. *The Social Psychology of Organizations.* John Wiley & Sons, 1966.
+- **When:** always
+- **How:** identify active maintenance on social technology; look for process reviews, knowledge transfer programs, adaptation to changed circumstances; stasis in a changing environment is decay
+- **Gap:** does not evaluate whether stasis is perceived as stability by participants - whether the absence of visible decay masks the accumulation of entropy in a changing environment
+
+**11. Legitimacy**
+
+- **Cluster:** Power and Governance
+- **Cite:** Suchman, M.C. "Managing Legitimacy." *Academy of Management Review* 20(3):571-610, 1995.
+- **When:** the subject claims authority, credibility, or deference that others accept
+- **How:** identify basis of legitimacy; determine if self-renewing through ongoing function or depreciating from past function
+- **Gap:** does not evaluate what compliance mechanisms substitute when legitimacy depreciates - whether participants stay from inertia, dependency, or coercion rather than from genuine deference
+
+**12. Prestige Allocation**
+
+- **Cluster:** Power and Governance
+- **Cite:** Bourdieu, P. *Distinction.* Harvard University Press, 1984.
+- **When:** the subject has internal status hierarchies that direct resource allocation, attention, or behavior
+- **How:** identify who is promoted, celebrated, deferred to; compare to who produces the stated output; if the lists diverge, prestige is misallocated
+- **Gap:** does not evaluate whether prestige misallocation drives productive participants to exit or disengage - whether the people who produce the stated output withdraw effort when recognition flows elsewhere (medium)
+
+**13. Alignment**
+
+- **Cluster:** Power and Governance
+- **Cite:** Jensen, M.C. and Meckling, W.H. "Theory of the Firm." *Journal of Financial Economics* 3(4):305-360, 1976.
+- **When:** the subject has both a stated mission and observable behavior that can be compared
+- **How:** compare stated mission with actual resource allocation; an alignment gap that has widened over five years is a finding
+- **Gap:** does not evaluate whether participants rationalize the alignment gap as necessary adaptation rather than drift - whether the stated mission becomes a rhetorical artifact while actual goals evolve undiscussed (medium)
+
+**14. Information Architecture**
+
+- **Cluster:** Information and Detection
+- **Cite:** Akerlof, G.A. "The Market for 'Lemons'." *Quarterly Journal of Economics* 84(3):488-500, 1970.
+- **When:** information asymmetry could affect the subject's function or governance
+- **How:** identify how information flows; determine if decision-relevant information is concentrated among a few; if a small group consistently has more and that translates to power, the subject is captured
+- **Gap:** does not evaluate detection lag - how long participants take to identify external structural causes when the asymmetry makes only internal explanations visible
+
+**15. Talent Pipeline**
+
+- **Cluster:** Sustainability
+- **Cite:** Lave, J. and Wenger, E. *Situated Learning.* Cambridge University Press, 1991.
+- **When:** the subject depends on a continuing flow of new practitioners to maintain function
+- **How:** determine newcomer retention over three years; look for early departure patterns, hostile onboarding, impenetrable inner circles; if leadership is entirely long-tenured with no newcomer rising, the pipeline is broken
+- **Gap:** does not evaluate whether pipeline failures alter the institutional culture of remaining participants - whether the absence of newcomers produces insularity, orthodoxy enforcement, or closing of ranks (medium)
+
+**16. Competitive Landscape**
+
+- **Cluster:** Market Structure
+- **Cite:** Schumpeter, J.A. *Capitalism, Socialism and Democracy.* Harper & Brothers, 1942.
+- **When:** the subject could face competition, alternatives, or substitutes; monopoly is a finding, not a skip
+- **How:** identify competitive environment; if monopoly, how long and what maintains it; monopoly for more than a decade without external pressure is high risk
+
+**17. Self-Correction**
+
+- **Cluster:** Information and Detection
+- **Cite:** Ashby, W.R. *An Introduction to Cybernetics.* Chapman & Hall, 1956.
+- **When:** the subject could benefit from detecting its own dysfunction
+- **How:** identify feedback mechanisms; determine if they are independent of the dynamics they detect; a self-correction mechanism run by the people whose work it evaluates is a ceremony
+- **Gap:** does not evaluate whether the absence of independent feedback causes participants to treat the current baseline as normal regardless of how far it has drifted from the original
+
+**18. Regulatory Capture**
+
+- **Cluster:** Power and Governance
+- **Cite:** Stigler, G.J. "The Theory of Economic Regulation." *Bell Journal of Economics* 2(1):3-21, 1971.
+- **When:** the subject operates in a regulated environment where rules could favor incumbents
+- **How:** identify regulations affecting the subject; determine if they raise barriers to entry or protect existing players; assess whether the regulated have influenced the regulators
+- **Gap:** does not evaluate whether captured regulation creates a false sense of oversight among participants - whether the existence of regulatory structure substitutes for actual quality discipline (medium)
+
+**19. Network Effects**
+
+- **Cluster:** Market Structure
+- **Cite:** Katz, M.L. and Shapiro, C. "Network Externalities, Competition, and Compatibility." *American Economic Review* 75(3):424-440, 1985.
+- **When:** the subject's value could increase with the number of participants or users
+- **How:** identify whether more participants make the subject more valuable to each participant; determine strength (direct vs indirect) and defensibility of the effect
+
+**20. Economies of Scale**
+
+- **Cluster:** Market Structure
+- **Cite:** Baumol, W.J. "On the Proper Cost Tests for Natural Monopoly in a Multiproduct Industry." *American Economic Review* 67(5):809-822, 1977.
+- **When:** size could confer cost advantages that smaller entrants cannot match
+- **How:** identify fixed vs marginal cost structure; determine if the cost curve produces natural monopoly at the extreme; assess whether scale advantages are growing or eroding
+
+**21. Lock-in / Switching Costs**
+
+- **Cluster:** Market Structure
+- **Cite:** Klemperer, P. "Markets with Consumer Switching Costs." *Quarterly Journal of Economics* 102(2):375-394, 1987.
+- **When:** participants could face costs to switch that exceed the cost of staying
+- **How:** identify sources of lock-in (technical integration, data, workflow, contracts, learning curves); estimate switching cost relative to dissatisfaction threshold
+- **Gap:** does not evaluate whether participants deepen their lock-in through compensating investments made while misattributing the problem - workarounds that increase switching costs while the participant believes they are solving the issue (medium)
+
+**22. Adverse Selection**
+
+- **Cluster:** Information and Detection
+- **Cite:** Akerlof, G.A. "The Market for 'Lemons'." *Quarterly Journal of Economics* 84(3):488-500, 1970.
+- **When:** the subject's mechanisms could attract the wrong participants or repel the right ones
+- **How:** identify selection dynamics; determine if highest-value participants exit first (evaporative cooling); assess whether the remaining pool degrades the subject's function
+- **Gap:** does not evaluate how remaining participants psychologically adapt to the degraded environment - whether they recalibrate expectations downward, mistake structural degradation for personal inadequacy, or develop compensating behaviors that mask the degradation from themselves
+
+**23. Principal-Agent Misalignment**
+
+- **Cluster:** Information and Detection
+- **Cite:** Jensen, M.C. and Meckling, W.H. "Theory of the Firm." *Journal of Financial Economics* 3(4):305-360, 1976.
+- **When:** those who act could have different incentives than those who bear consequences
+- **How:** identify the principal and the agent; determine where incentives diverge; assess whether the agent can take risks the principal bears (moral hazard) or reduce quality the principal cannot observe
+- **Gap:** does not evaluate whether the agent actively removes the principal's monitoring capability when reducing unobservable effort - whether observation mechanisms are dismantled in sequence with quality reduction
+
+**24. Commodity Trap**
+
+- **Cluster:** Market Structure
+- **Cite:** Porter, M.E. *Competitive Strategy.* Free Press, 1980.
+- **When:** the subject's core product or service could become undifferentiated
+- **How:** assess whether competition is collapsing to price; identify remaining differentiation and whether it is durable or eroding
+
+**25. Supply Chain Concentration**
+
+- **Cluster:** External Exposure
+- **Cite:** Chopra, S. and Sodhi, M.S. "Managing Risk to Avoid Supply-Chain Breakdown." *MIT Sloan Management Review* 46(1):53-61, 2004.
+- **When:** the subject depends on supply nodes whose failure would cascade
+- **How:** map critical dependencies; identify single points of failure; assess whether alternatives exist or could be built
+
+**26. Subsidy Dependency**
+
+- **Cluster:** Sustainability
+- **Cite:** Faulhaber, G.R. "Cross-Subsidization: Pricing in Public Enterprises." *American Economic Review* 65(5):966-977, 1975.
+- **When:** the subject's economics depends on cross-subsidization, government support, or hidden transfers
+- **How:** identify subsidy sources; assess what happens if withdrawn; determine whether the subject is viable at unsubsidized economics
+- **Gap:** does not evaluate whether participants have calibrated their expectations and operations to subsidized economics - whether withdrawal produces shock disproportionate to the subsidy's size because practices assumed permanence
+
+**27. Goodhart's Law**
+
+- **Cluster:** Information and Detection
+- **Cite:** Goodhart, C.A.E. *Monetary Theory and Practice.* Macmillan, 1984.
+- **When:** the subject uses measurements as targets for optimization
+- **How:** identify key metrics; determine if they have diverged from the outcomes they were meant to track; assess whether optimization against the metric has displaced the underlying goal
+- **Gap:** does not evaluate whether participants continue to rely on decoupled metrics as quality signals, making decisions calibrated to a measurement that no longer tracks the underlying reality
+
+**28. Two-Sided Market**
+
+- **Cluster:** Market Structure
+- **Cite:** Rochet, J.-C. and Tirole, J. "Platform Competition in Two-Sided Markets." *Journal of the European Economic Association* 1(4):990-1029, 2003.
+- **When:** the subject needs two or more distinct participant groups who depend on each other's presence
+- **How:** identify the sides; determine which side is harder to attract; assess chicken-and-egg vulnerability and whether the platform has solved it
+
+**29. Price Discrimination**
+
+- **Cluster:** Market Structure
+- **Cite:** Pigou, A.C. *The Economics of Welfare.* Macmillan, 1920.
+- **When:** the subject sells the same product at different prices to different segments
+- **How:** identify tiers and segments; determine which segments subsidize which; assess whether the cross-subsidization is stable or vulnerable to cream-skimming
+
+**30. Vertical Integration Risk**
+
+- **Cluster:** Market Structure
+- **Cite:** Klein, B., Crawford, R.G. and Alchian, A.A. "Vertical Integration, Appropriable Rents, and the Competitive Contracting Process." *Journal of Law and Economics* 21(2):297-326, 1978.
+- **When:** the subject's suppliers or customers could become competitors by moving up or down the stack
+- **How:** identify which adjacent players have the capability and incentive to integrate; assess hold-up risk and appropriable quasi-rents
+
+**31. Winner's Curse**
+
+- **Cluster:** Market Structure
+- **Cite:** Capen, E.C., Clapp, R.V. and Campbell, W.M. "Competitive Bidding in High-Risk Situations." *Journal of Petroleum Technology* 23(6):641-653, 1971.
+- **When:** the subject involves competitive bidding, auctions, or acquisition competition
+- **How:** determine if bidding pressure drives prices above intrinsic value; assess whether winners systematically overpay
+
+**32. Capacity Constraints**
+
+- **Cluster:** Market Structure
+- **Cite:** Laffont, J.-J. and Tirole, J. *A Theory of Incentives in Procurement and Regulation.* MIT Press, 1993.
+- **When:** demand could grow faster than supply can expand
+- **How:** assess demand trajectory vs supply expansion timeline; determine if quality shading, allocation pressure, or rationing results from the gap
+- **Gap:** does not evaluate whether participants attribute capacity-driven quality shading to the provider or to their own behavior - whether the rationing is visible or absorbed as normal variation (medium)
+
+**33. Capital Consumption**
+
+- **Cluster:** Sustainability
+- **Cite:** Mises, L. *Human Action.* Yale University Press, 1949.
+- **When:** the subject has accumulated capital - physical, intellectual, reputational, or institutional - that could be drawn down while the surface appears stable
+- **How:** assess whether gross investment in maintaining capital stock is sufficient to replace what is being consumed; look for deferred maintenance, aging infrastructure, endowments spent on operations, reputational capital spent on short-term gains, failure to invest in next-generation productive capacity; capital consumption can be masked for extended periods because the capital goods remain present while their economic value erodes
+- **Gap:** does not evaluate whether participants recognize the consumption for what it is or mistake the persistence of surface metrics for genuine health
+
+**34. Talent Supply**
+
+- **Cluster:** Sustainability
+- **Cite:** Becker, G.S. *Human Capital.* Columbia University Press, 1964.
+- **When:** the subject depends on specialized practitioners whose supply is not guaranteed
+- **How:** assess whether universities, training programs, and adjacent fields produce enough practitioners; determine if the field is contracting against competing opportunities (wage competition, prestige, working conditions)
+- **Gap:** does not evaluate whether talent scarcity creates quality dilution among remaining practitioners - whether the subject fills positions with less qualified replacements rather than leaving them empty (medium)
+
+**35. Demographic Concentration**
+
+- **Cluster:** Sustainability
+- **Cite:** Rao, H. and Argote, L. "Organizational Learning and Forgetting." *European Management Review* 3(2):77-85, 2006.
+- **When:** the workforce or knowledge base is concentrated in an age cohort, geography, or generation
+- **How:** assess age distribution of key practitioners; determine if departure creates a cliff (sudden) or a slope (gradual); estimate knowledge loss rate
+- **Gap:** does not evaluate whether the subject recognizes its demographic concentration as a risk or treats the current cohort as permanent (medium)
+
+**36. Jurisdictional Concentration**
+
+- **Cluster:** External Exposure
+- **Cite:** Tiebout, C.M. "Exports and Regional Economic Growth." *Journal of Political Economy* 64(2):160-164, 1956.
+- **When:** critical functions are concentrated in a single country or political jurisdiction whose stability is not guaranteed
+- **How:** identify geographic concentration of key capabilities; assess political stability of the jurisdiction; determine if alternatives exist or could be built under pressure
+
+**37. Sanctions / Export Control Exposure**
+
+- **Cluster:** External Exposure
+- **Cite:** Hufbauer, G.C. and Schott, J.J. *Economic Sanctions Reconsidered.* Institute for International Economics, 1985.
+- **When:** the subject could be disrupted by trade restrictions between states
+- **How:** identify cross-border dependencies; assess which restrictions are plausible; determine impact on function if imposed
+
+**38. Regime Dependency**
+
+- **Cluster:** External Exposure
+- **Cite:** North, D.C. *Institutions, Institutional Change and Economic Performance.* Cambridge University Press, 1990.
+- **When:** the subject's function depends on a specific government's policy, goodwill, or stability
+- **How:** identify which government policies the subject depends on; assess probability and impact of policy reversal or regime change
+
+**39. Political Orphan**
+
+- **Cluster:** External Exposure
+- **Cite:** Mayhew, D.R. *Congress: The Electoral Connection.* Yale University Press, 1974.
+- **When:** the subject could lack a political constituency that would fight for its survival under pressure
+- **How:** identify who benefits from the subject's existence; determine if beneficiaries have political voice and organization; assess whether anyone would lobby for the subject if threatened
+
+**40. Conflict Exposure**
+
+- **Cluster:** External Exposure
+- **Cite:** Collier, P. and Hoeffler, A. "On Economic Causes of Civil War." *Oxford Economic Papers* 50(4):563-573, 1998.
+- **When:** the subject sits in or depends on geography where armed conflict is plausible
+- **How:** identify geographic exposure; assess conflict probability on relevant timescales; determine impact on function
+
+**41. Resource Scarcity**
+
+- **Cluster:** Sustainability
+- **Cite:** Hotelling, H. "The Economics of Exhaustible Resources." *Journal of Political Economy* 39(2):137-175, 1931.
+- **When:** the subject depends on a finite, depleting, or physically constrained resource
+- **How:** identify critical resource dependencies; assess depletion trajectory and substitutability; determine price sensitivity to scarcity
+
+**42. Technology Disruption**
+
+- **Cluster:** Market Structure
+- **Cite:** Schumpeter, J.A. *Capitalism, Socialism and Democracy.* Harper & Brothers, 1942.
+- **When:** a fundamentally different technology could change the subject's economics or make it obsolete
+- **How:** identify where the subject sits on the technology S-curve; assess what emerging technologies threaten the current paradigm; determine timeline and probability of disruption
+
+**43. Gatekeeper Dependency**
+
+- **Cluster:** External Exposure
+- **Cite:** Areeda, P. "Essential Facilities: An Epithet in Need of Limiting Principles." *Antitrust Law Journal* 58(3):841-878, 1990.
+- **When:** the subject depends on private infrastructure (payment processors, cloud providers, DNS registrars, app stores, certificate authorities) that can unilaterally deny access based on discretionary policy
+- **How:** identify which infrastructure the subject cannot operate without; determine if the gatekeeper's decision to serve is discretionary or contractually guaranteed; assess whether alternatives exist or if the gatekeeper is a monopoly tollbooth; determine what would trigger refusal of service
+
+**44. Platform Risk**
+
+- **Cluster:** External Exposure
+- **Cite:** Rochet, J.-C. and Tirole, J. "Platform Competition in Two-Sided Markets." *Journal of the European Economic Association* 1(4):990-1029, 2003.
+- **When:** the subject is built on or inside another entity's platform that controls the rules of engagement
+- **How:** identify which platforms the subject depends on; determine what the platform controls (terms, pricing, feature access, visibility, removal); assess whether the platform has incentive to compete with, tax, or remove the subject; determine if the subject could survive de-platforming
+
+**45. Reputational Contagion**
+
+- **Cluster:** External Exposure
+- **Cite:** Jonsson, S., Greve, H.R. and Fujiwara-Greve, T. "Undeserved Loss: The Spread of Legitimacy Loss to Innocent Organizations in Response to Reported Corporate Deviance." *Administrative Science Quarterly* 54(2):195-228, 2009.
+- **When:** third parties (banks, advertisers, investors, partners) could refuse association because the reputational cost of being linked to the subject exceeds the economic benefit
+- **How:** identify which ecosystem participants are sensitive to reputational contagion; assess whether the subject's activities, sector, or associations carry stigma that could trigger withdrawal; determine if withdrawal by key partners would be survivable or fatal
