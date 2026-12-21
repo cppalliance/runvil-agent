@@ -855,7 +855,6 @@ for i, d in ipairs(diags) do
       id = d.id,
       name = d.name,
       kind = d.kind,
-      cite = d.cite,
       kill_rule = r.kill_rule,
       reason = r.reason,
     }
@@ -887,7 +886,6 @@ for i, d in ipairs(diags) do
       name = d.name,
       kind = d.kind,
       cluster = d.cluster,
-      cite = d.cite,
       confidence = r.confidence,
       finding = r.finding,
       evidence_ids = r.evidence_ids,
@@ -1440,7 +1438,7 @@ return out
 
 ### Kill Tests
 
-Evaluate the items below in order from top to bottom. If an item answers YES, withdraw the finding immediately (except `thin_evidence`, which withdraws only when genuine evidence is absent and otherwise downgrades confidence to `low`).
+Evaluate the items below in order from top to bottom. If an item answers YES, withdraw the finding immediately (except `thin_evidence`, which withdraws only when genuine evidence is absent and otherwise downgrades confidence to low).
 
 1. `healthy_or_routine` - Healthy maintenance or routine compliance. **Test:** Does the candidate finding primarily describe healthy, self-renewing institutional maintenance or routine regulatory authorization/registration rather than a material vulnerability, binding structural constraint, or competitive moat/asymmetry?
 2. `domain_mismatch` - Generic principle misapplied to the wrong domain. **Test:** Does this finding apply a commercial or institutional assumption that does not hold in this subject's specific sector, statutory mandate, or non-market structure?
@@ -1449,7 +1447,7 @@ Evaluate the items below in order from top to bottom. If an item answers YES, wi
 5. `cited_mismatch` - Cited bullets do not prove the claim. **Test:** Do the cited Evidence Packet bullets fail to actually demonstrate the specific structural finding or mechanism stated in the candidate finding?
 6. `generic_base_rate` - Base-rate truism without a subject-specific mechanism. **Test:** Could this finding be written about almost any organization in the base rate without naming a specific structural mechanism or vulnerability evidenced in this subject?
 7. `historical_counterexample` - Unanswered fifty-year counter-example. **Test:** If this finding predicts decay or failure from a structural weakness, has a well-documented institution with that exact property endured for fifty-plus years without the finding explaining why this subject is more vulnerable?
-8. `thin_evidence` - Fragile single-point inference. **Test:** Does the finding rest purely on inference from absence (withdraw), or on a single fragile secondary data point that one additional fact could overturn (downgrade to `low` confidence via `keep_finding` with `downgraded` set to `true`)?
+8. `thin_evidence` - Fragile single-point inference. **Test:** Does the finding rest purely on inference from absence (withdraw), or on a single fragile secondary data point that one additional fact could overturn (downgrade to low confidence via `keep_finding` with `downgraded` set to `true`)?
 
 ### Confidence Tiers
 
@@ -1742,7 +1740,7 @@ tools.offer(tools.adhoc({
         items = { type = "string", enum = valid_ids },
         minItems = 2,
         maxItems = 5,
-        description = "Exact finding IDs (such as ['4', '17'] or ['21', 'D1']) that "
+        description = "Exact finding IDs (such as ['4', '17'] or ['19', '21', '46']) that "
           .. "causally amplify or lock in one another",
       },
       mechanism = {
@@ -2288,7 +2286,7 @@ Inspect every named organization or group in the search results below (excluding
 - You may run at most **1** HTML `web_fetch` call (skipping PDFs) only if a promising snippet lacks one concrete detail.
 - For each specific named entity where the search results conclusively answer **YES** (at most **2** per lead), call `propose_actor` with:
   1. `motive_fact`: 1 to 2 neutral sentences proving Motive ending with `([Title - site](https://...))`.
-  2. `leverage_queries`: 1 or 2 concrete keyword search queries combining the actor name, **{{ var.entity }}** (or its regulator, standards body, or governing venue), and concrete channel keywords (`lobbying`, `rulemaking`, `comment letter`, `lawsuit`, `contract`, `board`, `standard`, `vote`) to test **Means and Opportunity**.
+  2. `leverage_queries`: 1 or 2 concrete keyword search queries combining the actor name, **{{ var.entity }}** (or its regulator, standards body, or governing venue), and concrete channel keywords ("lobbying", "rulemaking", "comment letter", "lawsuit", "contract", "board", "standard", "vote") to test **Means and Opportunity**.
   3. `leverage_question`: one binary YES/NO question asking whether public evidence shows this actor holds and exercises an active channel that can materially affect **{{ var.entity }}** or the rules governing this compound dynamic.
 - Skip generic professions ("lawyers", "consultants") and skip uncertain or NO entities, then call `finish`.
 
@@ -2548,14 +2546,14 @@ return models.loop(models.get("strong"))
 
 ### Actor Kill Tests
 
-Evaluate the items below in order from top to bottom. If an item answers YES, withdraw the candidate immediately (except `thin_evidence`, which withdraws when evidence is absent and otherwise downgrades confidence to `low`).
+Evaluate the items below in order from top to bottom. If an item answers YES, withdraw the candidate immediately (except `thin_evidence`, which withdraws when evidence is absent and otherwise downgrades confidence to low).
 
 1. `no_means` - No verified channel to affect the subject. **Test:** Do the **Means & Opportunity Search Results** fail to prove that this actor actively holds or exercises a concrete channel (lobbying, rulemaking, litigation, statutory/standards control, voting/veto authority, major contract leverage, or gatekeeping) capable of materially affecting the subject or the rules governing this dynamic? (Small workaround vendors or advisory blogs with no leverage over the subject answer YES and are killed here.)
 2. `already_covered` - Actor already captured in existing findings. **Test:** Is this specific actor (or group of upstream suppliers/competitors) already covered in **Existing Surviving Findings** under another diagnostic role?
 3. `generic_domain_incentive` - Generic sector participant without a subject-specific link. **Test:** Would this exact actor category (such as generic external counsel, routine auditors, or standard cloud vendors) appear around almost any organization in this domain without a concrete link to this subject?
 4. `already_handled` - Channel neutralized by documented practice. **Test:** Do facts in the Evidence Packet show that the subject has already neutralized or bypassed this actor's channel?
 5. `cited_mismatch` - Supporting facts do not match the claim. **Test:** Do the cited facts fail to show both a concrete motive and an active channel affecting the subject?
-6. `thin_evidence` - Fragile single-point inference. **Test:** Does the claim rest purely on speculation from absence (withdraw), or on a single fragile secondary mention that one additional fact could overturn (downgrade to `low` confidence via `keep_actor` with `downgraded` set to `true`)?
+6. `thin_evidence` - Fragile single-point inference. **Test:** Does the claim rest purely on speculation from absence (withdraw), or on a single fragile secondary mention that one additional fact could overturn (downgrade to low confidence via `keep_actor` with `downgraded` set to `true`)?
 
 ## Synthesis
 
@@ -2632,8 +2630,8 @@ Synthesize the diagnosis on **{{ var.entity }}** by calling `add_prediction` for
    - When `is_institution` is `true`, pick one of five institutional prognoses: `Functional` (active maintenance, live player, owned power, living tradition - required if zero findings survived), `Cargo Cult` (imitates functional forms without substance), `Abandoned` (once functional, now pilotless, decay underway), `Terminal` (active decay, dead tradition, collapse on a timeline), or `Indeterminate` (insufficient evidence). State that prognosis plainly in `verdict`.
    - When `is_institution` is `false` (market, industry, ecosystem), set `prognosis` to `non_institution` and write `verdict` as a flat one-sentence structural verdict without institutional labels.
 2. **Historical parallel:** Name one documented case from institutional history matching the *combination* of compound dynamics (or pass `""` if zero compounds survived).
-3. **Internal governing thesis:** Write one dense paragraph (`thesis`, never quoted verbatim in the final Brief) stating the dominant dynamic, its trajectory, and the structural reason for both.
-4. **Conditional predictions:** Call `add_prediction` for concrete conditional predictions across `short_term` (0 to 2 years), `medium_term` (2 to 5 years), and `long_term` (5 to 10 years), formatted as `"If X, then Y. If not, then Z. (<confidence> - <one-phrase reason>)"` (append "structurally inferred" when no directional evidence existed; skip unsupported horizons).{{ writing_notes_block }}
+3. **Governing thesis:** Write one dense paragraph (`thesis`) stating the dominant dynamic, its trajectory, and the structural cause of both.
+4. **Conditional predictions:** Call `add_prediction` for concrete conditional predictions across `short_term` (0 to 2 years), `medium_term` (2 to 5 years), and `long_term` (5 to 10 years), formatted as "If X, then Y. If not, then Z. (confidence - one-phrase reason)" (append "structurally inferred" when no directional evidence existed; skip unsupported horizons).{{ writing_notes_block }}
 
 ```lua
 messages:system(prose)
@@ -2690,7 +2688,7 @@ end))
 
 tools.offer(tools.adhoc({
   name = "set_synthesis",
-  description = "Record prognosis, top verdict, historical parallel, and internal thesis",
+  description = "Record prognosis, verdict, historical parallel, and governing thesis",
   stop = true,
   parameters = {
     type = "object",
@@ -2706,17 +2704,19 @@ tools.offer(tools.adhoc({
       },
       verdict = {
         type = "string",
-        description = "Flat one-sentence structural verdict for the Brief header",
+        description = "One declarative sentence stating the subject's prognosis (or "
+          .. "structural condition for a non-institution), core strength or weakness, "
+          .. "and primary exposure",
       },
       historical_parallel = {
         type = "string",
-        description = "1 to 2 sentences naming a documented institutional-history case "
-          .. "matching the combined compound dynamics, or empty string if zero compounds",
+        description = "1 to 2 sentences naming one documented case from institutional "
+          .. "history matching the combined compound dynamics, or empty string if none",
       },
       thesis = {
         type = "string",
-        description = "One governing internal paragraph (never printed verbatim) stating "
-          .. "the dominant dynamic, trajectory, and structural reason for both",
+        description = "One dense paragraph stating the dominant compound dynamic, its "
+          .. "trajectory, and the structural cause driving both",
       },
     },
   },
@@ -2819,6 +2819,7 @@ writing_notes = #var.plan.writing_notes > 0
 ```
 
 {{ editorial_rules }}
+
 {{ writing_notes }}
 
 {{ packet }}
