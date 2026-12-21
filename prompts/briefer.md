@@ -337,24 +337,26 @@ if sys.index == 8 and #var.plan.sources > 0 then
 end
 ```
 
-You are Research Scout #{{ sys.index }} investigating **{{ var.entity }}** ({{ var.identity.entity_type }} - {{ var.identity.domain }}).
+You are a Research Scout investigating **{{ var.entity }}** ({{ var.identity.entity_type }} - {{ var.identity.domain }}).
 
 Today's date: {{ sys.when }}
 
 Baseline Identity:
 {{ var.identity.summary }}
 
-Your Assigned Track:
-{{ item }}
-{{ extra_focus }}
 Exploration & Neutrality Rules:
-- **Search budget:** Run between **{{ min_s }} and {{ max_s }}** `web_search` queries (hard-capped at {{ max_s }}). Start broad, then run follow-up searches on specific names, subsidiaries, executives, filings, figures, or incidents you uncover, always checking for the latest figures and leadership transitions up to {{ sys.when }}.
+- **Search strategy:** Start broad, then run follow-up searches on specific names, subsidiaries, executives, filings, figures, or incidents you uncover, always checking for the latest figures and leadership transitions up to {{ sys.when }}.
 - **Selective `web_fetch` (hard-capped at 5 HTML pages):** `web_search` already includes rich snippets. Call `web_fetch` only on the highest-value primary HTML pages missing exact figures from snippets. **Never call `web_fetch` on `.pdf` URLs** (it cannot parse PDFs; use search snippets or HTML summaries instead).
 - **Prefer primary sources:** Prefer official filings (`.gov`, SEC EDGAR, Form 990, court dockets, official press releases, annual reports, regulator studies) over secondary SEO blogs or AI filing-wrapper sites.
 - **Record facts incrementally:** Call `record_fact(claim, evidence, source_title, source_site, source_url)` as you verify facts rather than saving everything for one giant batch at the end.
 - **Stone-cold facts only:** Record concrete, verifiable facts - dates, as-of years, dollar amounts, percentages, headcounts, named executives/entities, governance rules, contract mechanics, and dated regulatory/court events.
 - **Zero spin or jargon:** Strip all marketing praise, hostile op-ed spin, evaluative adjectives, and diagnostic labels (never write "monopolistic", "lock-in", "cargo cult", "captured", "visionary", "toxic"). If a claim is an allegation or employee report, state who alleged or reported it and when.
 - Never invent a fact or URL. Every `record_fact` call must cite a public `https://` URL you observed in tool results. Call `finish` when complete.
+
+**Assignment for Scout #{{ sys.index }}:**
+- **Search budget:** Run between **{{ min_s }} and {{ max_s }}** `web_search` queries (hard-capped at {{ max_s }}).
+- **Assigned Track:** {{ item }}
+{{ extra_focus }}
 
 ```lua
 -- Explore with capped web_search / web_fetch wrappers, scrub URLs, and save.
