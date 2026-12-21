@@ -6,10 +6,10 @@ publish = false
 
 [dependencies]
 bashkit-plugin = { package = "plugin-bashkit", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-bashkit", rev = "5dc451f6239daeca060602e09f42faa9efed89bc", default-features = false }
-harness-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "838ba84dbcda3783e92178e14aba185a3f75a2cc" }
-runvil = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "838ba84dbcda3783e92178e14aba185a3f75a2cc" }
-runvil-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "838ba84dbcda3783e92178e14aba185a3f75a2cc" }
-runvil-journal = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "838ba84dbcda3783e92178e14aba185a3f75a2cc" }
+harness-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "9a1e583be10773de51eaaf591c32a8384104eb96" }
+runvil = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "9a1e583be10773de51eaaf591c32a8384104eb96" }
+runvil-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "9a1e583be10773de51eaaf591c32a8384104eb96" }
+runvil-journal = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "9a1e583be10773de51eaaf591c32a8384104eb96" }
 runvil-plugin-sdk = { version = "0.10.0", git = "https://github.com/cppalliance/runvil-plugin-api", rev = "626bd548706a1ab05b4eea5d218a5ad3723642ed" }
 serde_json = "1"
 std-plugin = { package = "plugin-std", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-std", rev = "a0a1e3f7388ad60131d7ed35afff0cc970a25a36", default-features = false }
