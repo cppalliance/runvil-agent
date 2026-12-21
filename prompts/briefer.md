@@ -773,28 +773,18 @@ return M
 -- Parse ### The Six Clusters and ### Tests into validated tables.
 local function trim(s) return (s:match("^%s*(.-)%s*$")) end
 
-local clusters, seen_cluster = {}, {}
+local clusters, by_name = {}, {}
 for _, item in ipairs(prompt.section("The Six Clusters", "list").items) do
-  local name, id_list, question = item:match(
-    "^%*%*([^%*]+)%*%*%s*%(([%d,%s]+)%)%s*%-%s*(.+)$"
-  )
+  local name, question = item:match("^%*%*([^%*]+)%*%*%s*%-%s*(.+)$")
   assert(name and question, "malformed cluster item: " .. item)
   name, question = trim(name), trim(question)
   assert(#name > 0 and #question > 0, "empty cluster field: " .. item)
-  assert(not seen_cluster[name], "duplicate cluster: " .. name)
-  seen_cluster[name] = true
-  local tests = {}
-  for tok in (id_list .. ","):gmatch("([^,]*),") do
-    local id = tonumber(tok:match("^%s*(%d+)%s*$"))
-    assert(id and math.type(id) == "integer", "bad cluster test id: " .. tok)
-    tests[#tests + 1] = id
-  end
-  assert(#tests > 0, "cluster has no tests: " .. name)
-  clusters[#clusters + 1] = {
-    name = name, tests = tests, question = question,
-  }
+  assert(not by_name[name], "duplicate cluster: " .. name)
+  local c = { name = name, tests = json.array(), question = question }
+  clusters[#clusters + 1] = c
+  by_name[name] = c
 end
-assert(#clusters == 6, "expected 6 clusters, got " .. #clusters)
+assert(#clusters > 0, "expected at least one cluster")
 
 local allowed = {
   cluster = true, cite = true, when = true, how = true, gap = true,
@@ -817,7 +807,7 @@ for i = 1, #blocks, 2 do
   local id = tonumber(num_s)
   name = name and trim(name) or ""
   assert(
-    id and math.type(id) == "integer" and id >= 1 and id <= 45 and #name > 0,
+    id and math.type(id) == "integer" and id >= 1 and #name > 0,
     "malformed test header: " .. head.text
   )
   assert(diagnostics[id] == nil, "duplicate test id: " .. id)
@@ -833,46 +823,30 @@ for i = 1, #blocks, 2 do
   for _, req in ipairs(required) do
     assert(entry[req] and #entry[req] > 0, "missing '" .. req .. "' in #" .. id)
   end
+  local c = assert(
+    by_name[entry.cluster],
+    "unknown cluster '" .. entry.cluster .. "' in test #" .. id
+  )
   diagnostics[id] = entry
   diag_count = diag_count + 1
+  c.tests[#c.tests + 1] = id
 end
-assert(diag_count == 45, "expected 45 diagnostics, got " .. diag_count)
-for i = 1, 45 do
+assert(diag_count > 0, "expected at least one diagnostic test")
+for i = 1, diag_count do
   assert(diagnostics[i] ~= nil, "missing diagnostic #" .. i)
 end
-
-local mapped, mapped_count = {}, 0
-for _, c in ipairs(clusters) do
-  for _, id in ipairs(c.tests) do
-    local d = assert(
-      diagnostics[id],
-      "cluster '" .. c.name .. "' cites missing test #" .. id
-    )
-    assert(not mapped[id], "test #" .. id .. " appears in multiple clusters")
-    assert(
-      d.cluster == c.name,
-      string.format(
-        "cluster mismatch on test #%d: list='%s', test='%s'",
-        id, c.name, d.cluster
-      )
-    )
-    mapped[id] = c.name
-    mapped_count = mapped_count + 1
-  end
-end
-assert(mapped_count == 45, "expected 45 mapped tests, got " .. mapped_count)
 
 return { clusters = clusters, diagnostics = diagnostics }
 ```
 
 ### The Six Clusters
 
-1. **Information and Detection** (14, 17, 22, 23, 27) - can participants see what is happening?
-2. **Power and Governance** (1, 4, 5, 11, 12, 13, 18) - who steers, is it legitimate?
-3. **Sustainability** (6, 15, 26, 33, 34, 35, 41) - is the subject consuming more than it replaces?
-4. **Market Structure** (16, 19, 20, 21, 24, 28, 29, 30, 31, 32, 42) - what does the competitive structure produce?
-5. **External Exposure** (25, 36, 37, 38, 39, 40, 43, 44, 45) - what could disrupt from outside?
-6. **Institutional Form** (2, 3, 7, 8, 9, 10) - is the form functional or ceremonial?
+1. **Information and Detection** - can participants see what is happening?
+2. **Power and Governance** - who steers, is it legitimate?
+3. **Sustainability** - is the subject consuming more than it replaces?
+4. **Market Structure** - what does the competitive structure produce?
+5. **External Exposure** - what could disrupt from outside?
+6. **Institutional Form** - is the form functional or ceremonial?
 
 ### Tests
 
