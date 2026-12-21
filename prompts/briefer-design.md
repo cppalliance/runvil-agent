@@ -8,7 +8,7 @@ We build and lock down one pipeline section (or cohesive group) at a time, testi
 
 - **Light on Lua, heavy on prose:** target 15-20% or fewer lines of Lua in the finished prompt. Keep domain rules, track prompts, categories, market-structure funnels, diagnostic criteria, editorial rules, and templates in Markdown prose, not Lua tables.
 - **Prompt style conventions:** write section commentary as formatted Markdown above a blank-line-separated `---` thematic break (never HTML `<!-- -->` comments), leave step numbers out of `briefer.md` headings and Lua comments, and wrap Lua lines at `<= 96-100` columns at semantic stops so rendered code boxes never show horizontal scrollbars.
-- **Structured output via `tools.adhoc` + `models.loop()` + `models.stop()`:** every structured stage records items through small, typed `tools.adhoc` tools and terminates cleanly via `models.stop()`, never by asking a model for raw JSON text and calling `json.decode`.
+- **Structured output via `tools.adhoc` (`stop = true`) + `models.loop()`:** every structured stage records items through small, typed `tools.adhoc` tools and terminates cleanly via `stop = true` on its completion/decision tool(s) (returning `nil, "reason"` to reject premature completion), never by asking a model for raw JSON text and calling `json.decode`.
 - **Public-web URL hygiene & citation integrity:** scrub every external source link through `urls.canonical` + `urls.is_public_web` (and `urls.dedup(..., { canonicalize = true, public_only = true, drop_invalid = true })`), handle balanced parentheses (`%b()`) in inline links, and verify every `record_evidence` URL against `known-urls.json` + live verification results so mistyped or hallucinated URLs cannot enter `evidence.md`.
 - **Guidance discipline on every stage:** raw `var.guidance` is parsed once in `## Plan` into neutralized, stage-specific slices in `var.plan`. Every subsequent stage explicitly specifies which slice of `var.plan` it reads and what it is insulated from so user framing does not bias factual collection or diagnosis.
 - **Stone-cold neutral evidence:** the Briefer pipeline is an amplifier. Anything in `evidence.md` gets multiplied by downstream diagnostic rules. `evidence.md` holds only concrete, dated, quantified, source-linked facts with zero evaluative adjectives or diagnostic jargon.
@@ -23,7 +23,7 @@ We build and lock down one pipeline section (or cohesive group) at a time, testi
 4. **Research** (`## Research` + `### Tracks` + `### Scout`): 8-arm `tasks.fanout` multi-search exploration with Scout-time `category` tagging into `raw-cat-1.md` .. `raw-cat-7.md` + `known-urls.json`. *(Built & verified)*
 5. **Evidence** (`## Evidence` + `### Consolidate` + `### Classify` + `### Categories` + `### Market Structures` + `### Operating Mechanisms`): 7-arm parallel category consolidation (`5 to 8` bullets per category) followed by a dedicated 1-round `### Classify` pass over the numbered funnels (`var.market_structure`, `var.operating_mechanism`), assembling `evidence.md`. *(Built & verified)*
 6. **Theoretical Foundation** (`## Theoretical Foundation` + `### Gate`): *(Built & verified - strict header-only Evidence Firewall; over-generates 8-10 live-verified sector-plumbing and academic candidates, then gates to `<= 5` winners (`<= 50` total diagnostics, `<= 3` per cluster, zero `unclustered`) appended to `var.diagnostics` and `var.clusters`)*
-7. **Diagnosis** (`## Diagnosis`): *(Placeholder - run per-rule inference over `evidence.md` + `var.plan.diagnosis_focus` via `tasks.fanout`)*
+7. **Diagnosis** (`## Diagnosis` + `### Evaluate` + `### Confidence Tiers`): *(Built - 50-arm lazy `tasks.fanout` over `var.diagnostics` with shared system-prompt KV prefix caching over `evidence.md`, producing `var.findings` breadcrumbs, `var.audit` counts, and `diagnosis.md`)*
 8. **Challenge & Enrichment** (`## Challenge`): *(Placeholder - adversarial Analyst stress-test, beneficiaries/dark influence, and directional trajectory)*
 9. **Compounds** (`## Compounds`): *(Placeholder - discover and stress-test cross-finding compound interactions)*
 10. **Synthesis** (`## Synthesis`): *(Placeholder - assemble writing packet: thesis, verdict/prognosis, dominant dynamic, predictions, counts; reads `var.plan.writing_notes`)*
@@ -35,24 +35,23 @@ We build and lock down one pipeline section (or cohesive group) at a time, testi
 
 - **Input:** `args.text` (single freeform string).
 - **Guidance interaction:** Extracts raw `var.guidance` (explicit instructions, focus areas, files, URLs, comparisons, scope notes, ignoring polite filler) first, then extracts canonical proper name `var.entity` (preserving action-word names like `Jump Trading`).
-- **Mechanics:** Loads `require("/Great Founder Theory")` into `var.clusters` and `var.diagnostics` at run start (fail-fast validation before any LLM call), then runs a single `set_intake` adhoc tool calling `models.stop()` (1 LLM round).
+- **Mechanics:** Loads `require("/The Briefer/Great Founder Theory")` into `var.clusters` and `var.diagnostics` at run start (fail-fast validation before any LLM call), then runs a single `set_intake` adhoc tool (`stop = true`, 1 LLM round).
 
-## Disambiguate (`## Disambiguate` -> `### Entity Types`)
+## Disambiguate (`## Disambiguate`)
 
 - **Input:** `var.entity`, `var.guidance`, `{{ sys.when }}`.
 - **Guidance interaction:** Uses `var.guidance` solely to disambiguate colliding entity names (for example, `"Mercury"` + `"fintech startup"` -> Mercury Technologies, whereas bare `"Mercury"` triggers ambiguity exit). Does not carry user framing into `var.identity`.
 - **Mechanics:**
-  - Allowed `entity_type` values (`company`, `institution`, `committee`, `foundation`, `project`, `market`, `industry`, `ecosystem`, `document`) live in `### Entity Types` and bind directly as a JSON Schema `enum` on `confirm_entity`.
-  - Offers `web/search` plus two terminal adhoc tools (both calling `models.stop()`):
-    - `confirm_entity({ canonical_name, entity_type, domain, summary })`: updates `var.entity` to `canonical_name` and stores `var.identity = { entity_type, domain, summary }` (newlines collapsed via `lib.clean_line`).
+  - Offers `web/search` plus two mutually exclusive `stop = true` adhoc tools:
+    - `confirm_entity({ canonical_name, is_institution, domain, summary })`: updates `var.entity` to `canonical_name` and stores `var.identity = { is_institution, domain, summary }` (newlines collapsed via `lib.clean_line`).
     - `report_ambiguity({ reason, candidates })`: sets `var.ambiguous` when multiple distinct entities match and `var.guidance` does not resolve which one (or when no real entity is found). If triggered, `## Disambiguate` returns the candidate report immediately and ends the run.
 
 ## Plan (`## Plan`)
 
-- **Input:** `var.entity`, `var.identity`, `var.guidance`, and the 8 track descriptions from `/Research/Tracks`.
+- **Input:** `var.entity`, `var.identity`, `var.guidance`, and the 8 track descriptions from `/The Briefer/Research/Tracks`.
 - **Guidance interaction:** Single gateway where raw `var.guidance` is sanitized and routed. Downstream stages do not read `var.guidance` directly.
   - **When `var.guidance == ""`:** Zero LLM calls. Initializes `var.plan` with default search budget (`min_searches = 3, max_searches = 5`) and empty overrides, then calls `jump("../Research")`.
-  - **When `var.guidance ~= ""`:** Runs 1 `models.loop()` round offering 5 compact short-schema tools + `finish()` (`models.stop()`):
+  - **When `var.guidance ~= ""`:** Runs 1 `models.loop()` round offering 5 compact short-schema tools + `finish()` (`stop = true`):
     1. `set_budget({ min_searches, max_searches })` - global per-track search budget (clamped to `1..12`, e.g. quick pass `2..3`, deep dive `6..10`).
     2. `focus_track({ track, focus, min_searches, max_searches })` - assigns a **neutral, falsifiable investigative question** to track `1..8` (only the 1-2 tracks where it belongs, preventing cross-arm pile-on) and sets that track's search budget.
     3. `add_source_hint({ kind, target, note })` - records explicit URLs or local workspace files named by the user.
@@ -76,7 +75,7 @@ We build and lock down one pipeline section (or cohesive group) at a time, testi
   - `tasks.concurrency(4)` + `tasks.fanout("Scout", tracks)` runs 4 concurrent scouts at a time across the 8 tracks.
   - Shared helpers in `## Lib` (`require("/Lib")`) wrap `web/search` and `web/fetch` with hard caps (`max_s` searches, `<= 5` HTML fetches, `max_chars = 12000`, `.pdf` URL rejection before HTTP dispatch, and `pcall` error handling).
   - `record_fact` canonicalizes `source_url` via `urls.canonical` and enforces `urls.is_public_web` before recording.
-  - `finish()` checks `web.searches >= min_s` before calling `models.stop()`, forcing multi-step lead following.
+  - `finish()` (`stop = true`) checks `web.searches >= min_s` and `#facts > 0`, returning `nil, reason` if unmet to force multi-step lead following.
   - Each arm writes its collected facts to `research-{{ sys.index }}.json` in `store`, and `## Research` combines them into `raw-research.md` (stripping redundant `- <site>` title stutters) plus `known-urls.json` for `## Evidence` verification.
 
 ## Evidence (`## Evidence` -> `### Categories` + `### Market Structures` + `### Operating Mechanisms`)
