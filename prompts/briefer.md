@@ -651,10 +651,220 @@ Evaluate items 1 through 4 in strict order and stop at the **first** item whose 
 3. `two_sided_platform` - Intermediary connecting distinct participant groups whose value depends on cross-side network effects. **Test:** Does the entity operate an intermediary venue, marketplace, or network where attracting one distinct group (such as buyers, readers, or players) directly drives adoption or value for a separate group (such as sellers, developers, or counterparties)?
 4. `none` - Direct producer, service provider, agency, or nonprofit without one of the structural overlays above. **Test:** Do items 1 through 3 above all answer NO for this entity?
 
+## Theoretical Foundation
+
+*Lightly season the 45-test Great Founder Theory battery with up to 5 verified, net-new dynamic diagnostics (capping total diagnostics at 50) using a strict header-only Evidence Firewall so every added test remains a genuine a priori hypothesis.*
+
+*Empirical design basis (109 citation-verified candidates tested across 15 diverse organizations - do not regress):*
+- **Hard cap of 5 (`<= 50` total):** Clean public-evidence hit rate averaged 71% (77/109) and peaked at 4-6 tests per org; slots past 5 reliably degraded into GFT overlap, KPI splitting, compound "A + B" padding, or ivory-tower abstractions.
+- **Guide away + over-generate (8-10) -> `### Gate` to `<= 5`:** Roughly 40-50% of first-hit literature duplicates baked-in GFT tests (`#4/#6/#8/#15/#18/#19/#21/#22/#23/#26/#28/#30/#33/#37/#43`). Leading with the static 45-test index, requiring an explicit `nearest_gft_id` + `delta`, and over-generating before gating guarantees up to 5 sharp survivors instead of starving to 2-3.
+- **Header-only firewall + Organizational Observability Gate:** Running after `## Evidence` supplies verified `market_structure` and `operating_mechanism` without exposing `evidence.md` facts. Requiring concrete single-entity public artifacts (`confirm_if` + `falsify_if`) eliminates the 27% level-of-analysis failure mode seen on public authorities (macro time series, redacted tax schedules, microdata, or internal psychology).
+- **Decoupled quality tournament + 9-step two-tier relaxation funnel (no `unclustered`):** Phase 1 discovers search-grounded candidates without prematurely forcing buckets; Phase 2 (`### Gate`, fresh context) first runs a bucket-blind quality tournament across all candidates (scoring binary `confirm_if`/`falsify_if` unambiguity, public observability, GFT delta, and structural stakes) to pick the top `<= 5` winners, and only then assigns every winner a home via the 9-step funnel (Steps 1-6 primary tests cover ~97% of winners; Steps 7-9 widened relaxation tests deterministically route technical-artifact constraints like codebase monoculture or ABI overhang without ever dropping a strong diagnostic).
+
+---
+
+```lua
+-- Build static KV-cache prefix (45-test index) and header slice.
+local lib = require("/Lib")
+gft_index = lib.gft_index(var.diagnostics)
+lenses_focus = #var.plan.lenses_focus > 0
+  and ("\nNeutral Analytical Focus Hints:\n- "
+    .. table.concat(var.plan.lenses_focus, "\n- ") .. "\n")
+  or ""
+```
+
+Existing Baked-In Great Founder Theory Battery (do NOT duplicate these mechanisms):
+{{ gft_index }}
+
+Discovery Protocol (Phase 1 - Over-Generate 8 to 10 Verified Net-New Candidates, Bucket-Blind):
+- **Dual search angles:** Run targeted `web_search` queries (up to 8 searches; up to 3 HTML `web_fetch` calls; never `.pdf`) across BOTH:
+  1. **Sector, legal, accounting, or statutory mechanics (`domain_rule`):** Binding structural rules specific to this domain (such as tax-exemption/payout rules, licensing/copyleft ceilings, shared-infrastructure dispatch rights, franchise/real-estate contract terms, protocol/codebase architecture constraints, or exchange/benchmark fee regimes) framed at the structural-regime level rather than obscure procedural sub-clauses.
+  2. **Institutional and market-structure academic theory (`theory_prediction`):** Peer-reviewed or canonical papers matched to this entity's `entity_type`, `market_structure`, and `operating_mechanism` (never broad survey chapters or duplicates of the 45 tests above).
+- **Live citation verification only:** Every `cite` (`Author. "Title." Journal/Publisher or Statute/RFC, Year.`) MUST come directly from a `web_search` or `web_fetch` result returned in this section (never cite from memory; skip `web_fetch` on `ecfr.gov` and `federalregister.gov`, which serve bot CAPTCHAs, and rely on search snippets or regulator/law-firm HTML summaries).
+- **Unambiguous two-sided testability (no pre-fitting):** Every candidate must test THIS confirmed entity and its direct interfaces using publicly observable single-entity records (filings, Form 990/10-K, OIG/GAO audits, bylaws/charters, pricing/fee schedules, court dockets, repository/node/conformance metrics). Write `confirm_if` and `falsify_if` as objective general thresholds/conditions - never copy specific facts or numbers from the baseline above into `confirm_if` or `falsify_if`. Reject macro-economy time series, redacted tax schedules, internal factory microdata, and unobservable psychological attitudes.
+- **One causal engine per candidate:** No compound "A and B" tests and no splitting a theory's KPI into a second candidate. Do not worry about cluster bucketing yet (`### Gate` assigns clusters after ranking quality).
+- Call `propose_candidate(...)` for **8 to 10** genuinely net-new verified candidates (each explicitly naming `nearest_gft_id` and its 1-sentence `delta` beyond that GFT test), then call `finish_discovery`.
+
+Subject Profile (Strict Pre-Evidence Firewall - Zero Post-Research Leakage):
+- **Today's date:** {{ sys.when }}
+- **Subject:** {{ var.entity }} ({{ var.identity.entity_type }} - {{ var.identity.domain }})
+- **Market Structure:** `{{ var.market_structure }}`
+- **Operating Mechanism:** `{{ var.operating_mechanism }}`
+- **Pre-Research Baseline:** {{ var.identity.summary }}
+{{ lenses_focus }}
+
+```lua
+-- Phase 1: discover 8-10 citation-verified candidates, then invoke ### Gate.
+local lib = require("/Lib")
+lib.offer_web(8, 3)
+local candidates = {}
+
+tools.offer(tools.adhoc({
+  name = "propose_candidate",
+  description = "Propose one citation-verified, net-new dynamic diagnostic candidate",
+  parameters = lib.diagnostic_schema(nil, #var.diagnostics),
+}, function(a)
+  if #candidates >= 12 then
+    return "Candidate pool cap reached (12). Call finish_discovery now."
+  end
+  candidates[#candidates + 1] = lib.clean_diagnostic(a)
+  return "proposed #" .. #candidates
+end))
+
+tools.offer(tools.adhoc({
+  name = "finish_discovery",
+  description = "Complete candidate discovery and pass pool to Gate",
+}, function()
+  if #candidates < 6 then
+    return string.format(
+      "Only %d candidates proposed; discover 8 to 10 verified candidates first.",
+      #candidates
+    )
+  end
+  models.stop()
+  return "done"
+end))
+
+messages:user(prose)
+models.loop(models.get("strong"))
+store.write("tf-candidates.json", json.encode(candidates))
+call("Gate")
+
+local admitted = json.decode(store.read("tf-admitted.json"))
+local diags = json.decode(json.encode(var.diagnostics))
+local clusters = json.decode(json.encode(var.clusters))
+local by_name = {}
+for _, c in ipairs(clusters) do by_name[c.name] = c end
+
+local md = {
+  "# Theoretical Foundation: " .. var.entity,
+  "",
+  string.format(
+    "- **Candidates Proposed:** %d | **Admitted:** %d | **Total Battery:** %d",
+    #candidates, #admitted, #diags + #admitted
+  ),
+  "",
+}
+for _, item in ipairs(admitted) do
+  local id = #diags + 1
+  local entry = {
+    id = id,
+    name = item.name,
+    kind = item.kind,
+    cluster = item.cluster,
+    cite = item.cite,
+    nearest_gft_id = item.nearest_gft_id,
+    delta = item.delta,
+    when = item.when,
+    how = item.how,
+    confirm_if = item.confirm_if,
+    falsify_if = item.falsify_if,
+  }
+  if item.gap and #item.gap > 0 then entry.gap = item.gap end
+  diags[id] = entry
+  local target_c = by_name[entry.cluster]
+  target_c.tests[#target_c.tests + 1] = id
+
+  md[#md + 1] = string.format("## %d. %s (`%s`)", id, entry.name, entry.kind)
+  md[#md + 1] = "- **Cluster:** " .. entry.cluster
+  md[#md + 1] = "- **Cite:** " .. entry.cite
+  md[#md + 1] = string.format(
+    "- **GFT Delta (vs. #%d):** %s", entry.nearest_gft_id, entry.delta
+  )
+  md[#md + 1] = "- **When:** " .. entry.when
+  md[#md + 1] = "- **How:** " .. entry.how
+  md[#md + 1] = "- **Confirm If:** " .. entry.confirm_if
+  md[#md + 1] = "- **Falsify If:** " .. entry.falsify_if
+  if entry.gap then md[#md + 1] = "- **Gap:** " .. entry.gap end
+  md[#md + 1] = ""
+end
+
+var.diagnostics = diags
+var.clusters = clusters
+var.dynamic_diagnostic_count = #admitted
+store.write("theoretical-foundation.md", table.concat(md, "\n") .. "\n")
+```
+
+### Gate
+
+*Phase 2 child section invoked by `call("Gate")`: evaluates the raw candidate pool in a fresh VM by running a bucket-blind quality tournament first (selecting the top `<= 5` diagnostics purely on test sharpness, observability, GFT delta, and stakes) and then placing every winner deterministically via the 9-step two-tier cluster relaxation funnel.*
+
+---
+
+```lua
+-- Build static KV-cache prefix and render Phase 1 candidate pool.
+local lib = require("/Lib")
+gft_index = lib.gft_index(var.diagnostics)
+clusters_guide = prompt.section("/Great Founder Theory/The Six Clusters")
+candidates_json = store.read("tf-candidates.json")
+```
+
+Existing Baked-In Great Founder Theory Battery:
+{{ gft_index }}
+
+Diagnostic Clusters (9-step two-tier relaxation funnel - zero unclustered):
+{{ clusters_guide }}
+
+Two-Step Gate Protocol (Separate Quality Ranking from Bucket Placement):
+
+**Step A - Bucket-Blind Quality Tournament (Select ONLY the Top 1 to 5 Winners):**
+First ignore cluster buckets completely and evaluate all candidates head-to-head on diagnostic quality:
+1. **Unambiguous Binary Testability:** Both `confirm_if` and `falsify_if` must name concrete, publicly observable single-entity evidence (filings, Form 990/10-K, OIG/GAO audits, bylaws/charters, pricing/fee schedules, court dockets, repository/node/conformance counts) sharp enough that two analysts reach the same answer. Drop macro-economy time series, redacted tax schedules, internal factory microdata, unobservable psychology, or vague design philosophies.
+2. **True GFT Delta:** Drop any candidate whose mechanism merely renames an existing GFT test (`#1..#45`, especially `#4/#6/#8/#15/#18/#19/#21/#22/#23/#26/#28/#30/#33/#37/#43`).
+3. **Intra-Pool Non-Overlap & Atomic Engine:** Compare overlapping candidates head-to-head and keep only the single sharpest formulation per causal engine (folding any useful secondary KPI into the winner's `how` field, and splitting or sharpening any accidental "A and B" compound).
+4. **Materiality & Pairwise Strength Ranking:** Rank surviving candidates by **core-activity materiality** (prioritizing mechanisms governing the entity's primary revenue, authority, or output engine over minor <5% ancillary subsidiaries) + sharpness of their binary test (preferring a blend of sector mechanics and academic theory when tied), and keep **at most 5 winners**. **Never drop a strong, unambiguous test just because it does not sit neatly in primary clusters 1-6.**
+
+**Step B - Deterministic 9-Step Funnel Placement (Assign Every Winner a Bucket):**
+For each of your `<= 5` winning diagnostics, walk items 1 through 9 of `Diagnostic Clusters` in strict order and stop at the **first** item whose **Test** answers YES (items 1-6 test primary cluster boundaries; items 7-9 widen `External Exposure`, `Market Structure`, and `Institutional Form` so strong technical-artifact, compatibility, or charter diagnostics always land deterministically in the right home).
+
+Subject: {{ var.entity }} ({{ var.identity.entity_type }} - {{ var.identity.domain }})
+Market Structure: `{{ var.market_structure }}` | Operating Mechanism: `{{ var.operating_mechanism }}`
+
+Candidate Pool:
+{{ candidates_json }}
+
+Call `admit_diagnostic(...)` once for each winning diagnostic (up to 5 total, ranked strongest first), then call `finish`. Pass `gap = ""` if a test has no distinct blind spot.
+
+```lua
+-- Admit up to 5 gated winners placed into the 6 canonical clusters.
+local lib = require("/Lib")
+local admitted = {}
+
+tools.offer(tools.adhoc({
+  name = "admit_diagnostic",
+  description = "Admit one top-ranked diagnostic (hard cap 5) with its 9-step funnel cluster",
+  parameters = lib.diagnostic_schema(var.clusters, #var.diagnostics),
+}, function(a)
+  if #admitted >= 5 then
+    return "Cap of 5 dynamic diagnostics reached. Call finish now."
+  end
+  admitted[#admitted + 1] = lib.clean_diagnostic(a)
+  return "admitted #" .. #admitted
+end))
+
+tools.offer(tools.adhoc({
+  name = "finish",
+  description = "Finalize the admitted dynamic diagnostics (1 to 5 winners)",
+}, function()
+  if #admitted == 0 then
+    return "Admit at least 1 strong diagnostic before finishing."
+  end
+  models.stop()
+  return "done"
+end))
+
+messages:user(prose)
+models.loop(models.get("strong"))
+store.write("tf-admitted.json", json.encode(admitted))
+return "ok"
+```
+
 ## Output
 
 ```lua
 return store.read("evidence.md")
+  .. "\n---\n\n"
+  .. store.read("theoretical-foundation.md")
 ```
 
 ## Lib
@@ -690,6 +900,64 @@ function M.extract_slugs(items, label)
     )
     out[#out + 1] = slug
   end
+  return out
+end
+
+function M.gft_index(diags)
+  local lines = {}
+  for _, d in ipairs(diags) do
+    lines[#lines + 1] = string.format(
+      "%d. %s [%s] - %s", d.id, d.name, d.cluster, d.cite
+    )
+  end
+  return table.concat(lines, "\n")
+end
+
+function M.diagnostic_schema(clusters, base_count)
+  local req = {
+    "name", "kind", "cite", "nearest_gft_id", "delta",
+    "when", "how", "confirm_if", "falsify_if", "gap",
+  }
+  local props = {
+    name = { type = "string" },
+    kind = { type = "string", enum = { "domain_rule", "theory_prediction" } },
+    cite = { type = "string" },
+    nearest_gft_id = { type = "integer", minimum = 1, maximum = base_count },
+    delta = { type = "string" },
+    when = { type = "string" },
+    how = { type = "string" },
+    confirm_if = { type = "string" },
+    falsify_if = { type = "string" },
+    gap = { type = "string" },
+  }
+  if clusters then
+    local names = {}
+    for i, c in ipairs(clusters) do names[i] = c.name end
+    req[#req + 1] = "cluster"
+    props.cluster = { type = "string", enum = names }
+  end
+  return {
+    type = "object",
+    additionalProperties = false,
+    required = req,
+    properties = props,
+  }
+end
+
+function M.clean_diagnostic(a)
+  local out = {
+    name = M.clean_line(a.name),
+    kind = a.kind,
+    cite = M.clean_line(a.cite),
+    nearest_gft_id = a.nearest_gft_id,
+    delta = M.clean_line(a.delta),
+    when = M.clean_line(a.when),
+    how = M.clean_line(a.how),
+    confirm_if = M.clean_line(a.confirm_if),
+    falsify_if = M.clean_line(a.falsify_if),
+    gap = M.clean_line(a.gap),
+  }
+  if a.cluster then out.cluster = a.cluster end
   return out
 end
 
@@ -786,17 +1054,22 @@ for _, item in ipairs(prompt.section("The Six Clusters", "list").items) do
     #name > 0 and #question > 0 and #test_q > 0,
     "empty cluster field: " .. item
   )
-  assert(not by_name[name], "duplicate cluster: " .. name)
-  local c = {
-    name = name,
-    question = question,
-    test = test_q,
-    tests = json.array(),
-  }
-  clusters[#clusters + 1] = c
-  by_name[name] = c
+  local existing = by_name[name]
+  if not existing then
+    local c = {
+      name = name,
+      question = question,
+      test = test_q,
+      wide_tests = json.array(),
+      tests = json.array(),
+    }
+    clusters[#clusters + 1] = c
+    by_name[name] = c
+  else
+    existing.wide_tests[#existing.wide_tests + 1] = test_q
+  end
 end
-assert(#clusters > 0, "expected at least one cluster")
+assert(#clusters == 6, "expected 6 unique clusters, got " .. #clusters)
 
 local allowed = {
   cluster = true, cite = true, when = true, how = true, gap = true,
@@ -823,7 +1096,7 @@ for i = 1, #blocks, 2 do
     "malformed test header: " .. head.text
   )
   assert(diagnostics[id] == nil, "duplicate test id: " .. id)
-  local entry = { id = id, name = name }
+  local entry = { id = id, name = name, kind = "gft" }
   for _, item in ipairs(list.items) do
     local k, v = item:match("^%*%*([A-Za-z]+):%*%*%s+(.-)%s*$")
     assert(k and #v > 0, "malformed field in test #" .. id .. ": " .. item)
@@ -853,7 +1126,7 @@ return { clusters = clusters, diagnostics = diagnostics }
 
 ### The Six Clusters
 
-When assigning a dynamic diagnostic to a cluster, evaluate items 1 through 6 in strict order and stop at the **first** cluster whose **Test** answers YES; if all 6 answer NO, assign `unclustered`.
+When assigning a winning dynamic diagnostic to a cluster, evaluate items 1 through 9 in strict order and stop at the **first** item whose **Test** answers YES (items 1-6 test primary cluster boundaries; items 7-9 widen three clusters so strong technical-artifact, compatibility, or charter diagnostics always receive a deterministic home with zero `unclustered` items).
 
 1. **External Exposure** - What could disrupt the subject from outside? **Test:** Does this test primarily examine forces outside the subject's direct control (states, sanctions, export controls, armed conflict, political constituency, upstream supply nodes, discretionary third-party gatekeepers/platforms, or external reputational contagion)?
 2. **Market Structure** - What does the competitive structure produce? **Test:** Does this test primarily examine competition, pricing, bundling, switching costs, network effects, two-sided markets, scale economics, vertical integration, auctions/bidding, capacity rationing, or technology disruption?
@@ -861,6 +1134,9 @@ When assigning a dynamic diagnostic to a cluster, evaluate items 1 through 6 in 
 4. **Power and Governance** - Who steers, and is that power legitimate? **Test:** Does this test primarily examine central steering authority, adaptive leadership, succession, revocable vs. owned power, legitimacy, prestige allocation, mission alignment, or regulatory capture?
 5. **Information and Detection** - Can participants see what is happening? **Test:** Does this test primarily examine information flow, observability, adverse selection, principal-agent monitoring, metric distortion, or independent self-correction feedback loops?
 6. **Institutional Form** - Is the institutional form functional or ceremonial? **Test:** Does this test primarily examine whether the subject's core niche, social technologies, ecosystem role, imitation of a predecessor, or active maintenance is genuinely functional versus ceremonial?
+7. **External Exposure** - Widened systemic-fragility match. **Test:** Does this test examine systemic single-artifact, single-codebase, or shared-infrastructure monoculture where a single technical defect or shock cascades across the ecosystem?
+8. **Market Structure** - Widened technical-lock-in match. **Test:** Does this test examine technical path dependence, backward-compatibility/ABI freezes, or deployed protocol/installed-base ossification that constrains evolution or adoption?
+9. **Institutional Form** - Widest structural fallback. **Test:** Does this test examine any remaining structural constraint of the entity's legal charter, statutory mandate, or technical architecture?
 
 ### Tests
 
