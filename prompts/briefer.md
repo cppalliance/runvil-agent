@@ -767,7 +767,7 @@ return M
 
 ## Great Founder Theory
 
-*Canonical 45-test Great Founder Theory diagnostic battery and six-cluster map kept in Markdown prose, loaded via `require("/Great Founder Theory")` into `var.clusters` and `var.diagnostics` (placed after `## Output`'s `return` so the top-level walk never executes it).*
+This diagnostic battery stands on the shoulders of Samo Burja's [Great Founder Theory](https://samoburja.com/gft/) ([2020 Manuscript, PDF](https://samoburja.com/wp-content/uploads/2020/11/Great_Founder_Theory_by_Samo_Burja_2020_Manuscript.pdf)). Institutions do not run on autopilot, and prestige outlives competence by decades: what separates a living institution from a hollowed-out monument is whether a live player still holds owned power, renews its social technologies, and transfers tacit knowledge before succession fails. Built around Burja's core concepts and fortified with industrial organization economics and political risk analysis, the forty-five tests below dissect any organization that claims to last.
 
 ---
 
