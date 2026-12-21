@@ -26,6 +26,8 @@ runvil-agent inspect <RUN_ID> [INSPECT_OPTIONS]
 
 ## Recommended AI Prompt-Authoring & Debug Loop
 
+**Always test mid-pipeline changes via `replay` on the real prompt file - never build synthetic or standalone harness `.md` files.** Copying sections into ad-hoc test prompts risks paraphrasing drift, mocked `var`/`store` mismatches, and broken relative paths, whereas `runvil-agent replay <RUN_ID> <PROMPT_FILE> --until-before <Section>` replays earlier stages out of SQLite in milliseconds and runs the exact section in situ.
+
 1. **Static check first (offline, instant, zero LLM calls):**
    ```text
    runvil-agent <PROMPT_FILE> --check --error-format json
