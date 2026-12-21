@@ -14,7 +14,7 @@ args:
   required: [text]
 ---
 
-*Split the caller's freeform request into the subject entity and any raw guidance.*
+Separate the subject's proper name from any caller instructions before research begins. Extracting instructions first prevents action words inside proper names (like "Jump Trading" or "Open Market Committee") from being misread as commands.
 
 ---
 
@@ -51,13 +51,9 @@ assert(var.entity and #var.entity > 0, "set_intake was not called")
 
 ## Disambiguate
 
-*Confirm the exact real-world subject and record a short neutral baseline, or stop early if the name is ambiguous.*
+Verify the exact real-world subject and establish a short factual baseline before committing to full web research. Colliding names (such as "Mercury") stop here with a candidate list instead of burning eight parallel search tracks on the wrong subject, and recording whether a governing body exists settles upfront whether institutional-health diagnosis applies downstream.
 
 ---
-
-```lua
-entity_types_guide = prompt.section("Entity Types")
-```
 
 Run 1 or 2 `web_search` queries to identify the exact subject below.
 
@@ -65,40 +61,31 @@ Today's date: {{ sys.when }}
 Subject: {{ var.entity }}
 Context for disambiguation only: {{ var.guidance }}
 
-Allowed `entity_type` values:
-{{ entity_types_guide }}
-
 - If multiple distinct subjects share this name and neither prominence nor the context above resolves which one is meant, or if no real subject matches, call `report_ambiguity` with `reason` and a bulleted `candidates` list.
 - Otherwise call `confirm_entity`:
   - `canonical_name`: official name.
-  - `entity_type`: one value from the list above.
+  - `is_institution`: `true` if the subject has an identifiable governing, steering, or maintainer body (such as a company, agency, nonprofit, foundation, committee, or open-source project); `false` if it is a headless aggregate with no single steering body (such as an entire market, industry, or diffuse ecosystem).
   - `domain`: primary sector in plain words.
   - `summary`: one neutral paragraph of 120 to 200 words using current figures as of {{ sys.when }}. Cover founding year, founders, headquarters, legal or ownership form, primary output versus minor ancillary lines, and approximate scale. Use plain ASCII dashes ( - ) with spaces, zero evaluative adjectives, and no line breaks.
 
 ```lua
 -- Confirm canonical entity into var.identity, or exit early if ambiguous.
 local lib = require("/Lib")
-local entity_types = prompt.section("Entity Types", "list").items
 
 tools.offer("web/search")
 tools.offer(tools.adhoc({
   name = "confirm_entity",
-  description = "Confirm unambiguous subject identity and neutral baseline",
+  description = "Confirm unambiguous subject identity, institution flag, and baseline",
   parameters = {
-    type = "object",
-    additionalProperties = false,
-    required = { "canonical_name", "entity_type", "domain", "summary" },
-    properties = {
-      canonical_name = { type = "string" },
-      entity_type = { type = "string", enum = entity_types },
-      domain = { type = "string" },
-      summary = { type = "string" },
-    },
+    canonical_name = "string",
+    is_institution = "boolean",
+    domain = "string",
+    summary = "string",
   },
 }, function(a)
   var.entity = a.canonical_name
   var.identity = {
-    entity_type = a.entity_type,
+    is_institution = a.is_institution,
     domain = a.domain,
     summary = lib.clean_line(a.summary),
   }
@@ -123,21 +110,9 @@ if var.ambiguous then return var.ambiguous end
 assert(var.identity, "Disambiguate ended without confirming entity")
 ```
 
-### Entity Types
-
-- company
-- institution
-- committee
-- foundation
-- project
-- market
-- industry
-- ecosystem
-- document
-
 ## Plan
 
-*Turn raw user guidance into neutral, stage-specific slices in `var.plan` so later stages never read loaded phrasing. Skips the model call when `var.guidance` is empty.*
+Quarantine and neutralize caller instructions in a single pass so no later stage ever sees loaded user phrasing. Biased requests ("show how X crushes Y") are rewritten here into open, falsifiable questions routed only to the one or two tracks where they belong, while formatting and horizon preferences are held back until writing so they cannot skew fact gathering.
 
 ---
 
@@ -161,7 +136,7 @@ tracks_preview = prompt.section("/Research/Tracks")
 
 Route the user's raw guidance into clean, neutral instructions for the right pipeline stages, then call `finish`.
 
-Subject: {{ var.entity }} ({{ var.identity.entity_type }} - {{ var.identity.domain }})
+Subject: {{ var.entity }} ({{ var.identity.domain }})
 Baseline: {{ var.identity.summary }}
 Raw Guidance: {{ var.guidance }}
 
@@ -261,28 +236,36 @@ var.plan = plan
 
 ## Research
 
-*Run 8 parallel scouts (`tasks.concurrency(4)`) across **Tracks** and combine their findings into `raw-research.md` and `known-urls.json`.*
+Gather a broad, neutral factual base across eight orthogonal investigative tracks and sort discoveries directly into topic buckets as they arrive.
 
-*Design notes from 25 runs across 15 organizations:*
-- **Budget and concurrency:** At **3 to 8** searches and 8-wide concurrency, scouts ran 64-73 searches (839 KB of search JSON re-sent ~5.2x across turns) and hit provider rate limits without finding more primary filings. Capping defaults at **3 to 5** searches with `tasks.concurrency(4)` cut search payloads by 46% while keeping 71-90% core-fact recall.
-- **Cross-scout overlap is an echo warning:** Multi-scout URL hits (6-25% of URLs) are mostly Wikipedia and overview blogs, while primary government, SEC, and court records show up in a single specialist scout. Never treat multi-scout repeats as independent corroboration.
-- **Slice guidance per track:** Broadcasting user focus to all 8 scouts made every arm chase the same angle; routing focus to 1-2 tracks keeps the rest independent.
-- **Hard caps and PDF guard:** `web/fetch` rejects PDFs (18 wasted calls in 5 runs), and prose-only limits let 30% of scouts exceed 5 fetches, so Lua enforces both.
+- **Tight search budgets beat wide sweeps:** Across 25 runs on 15 organizations, letting scouts run up to 8 searches at full concurrency burned 64-73 queries (839 KB of search payloads re-sent ~5.2x across turns) and tripped rate limits without adding primary sources; capping defaults at **3 to 5** searches cut payload volume by 46% while preserving 71-90% core-fact recall.
+- **Tagging at the source avoids a router pass:** Having scouts classify each fact's topic as they record it places cross-track contradictions side-by-side in small packets with zero extra model passes.
+- **Cross-track overlap is an echo warning:** URLs found by multiple scouts (6-25%) are mostly Wikipedia and overview blogs, whereas hard regulatory, tax, and court filings surface in one specialist track. Multi-scout hits never imply independent corroboration.
 
 ---
 
 ```lua
--- Run 8 scouts (4 concurrent at a time) and combine research-1..8.json.
+-- Run 8 scouts and bucket facts by category into raw-cat-1.md .. raw-cat-7.md.
 local lib = require("/Lib")
-tasks.concurrency(4)
 local tracks = prompt.section("Tracks", "list").items
+local cats = lib.parse_categories(prompt.section("/Evidence/Categories", "list").items)
 tasks.fanout("Scout", tracks)
 
-local lines = { "# Raw Scout Findings: " .. var.entity, "" }
+local by_cat, cat_idx = {}, {}
+for i, c in ipairs(cats) do
+  by_cat[i] = {
+    string.format("# Raw Scout Findings - %s: %s", c.name, var.entity),
+    "Category scope: " .. c.scope,
+    "",
+  }
+  cat_idx[c.name] = i
+end
+
+local all_lines = { "# Raw Scout Findings: " .. var.entity, "" }
 local known, n = {}, 0
 for i = 1, #tracks do
   local data = json.decode(store.read("research-" .. i .. ".json"))
-  lines[#lines + 1] = string.format(
+  all_lines[#all_lines + 1] = string.format(
     "## Track %d (%d searches, %d facts)\nAssignment: %s\n",
     i, data.searches, #data.facts, tracks[i]
   )
@@ -290,22 +273,36 @@ for i = 1, #tracks do
     n = n + 1
     known[f.source_url] = true
     local label = lib.cite_label(f.source_title, f.source_site)
-    lines[#lines + 1] = string.format(
-      "- [F%d] %s - %s ([%s](%s))",
-      n, f.claim, f.evidence, label, f.source_url
+    local bullet = string.format(
+      "- [F%d | Scout %d] %s - %s ([%s](%s))",
+      n, i, f.claim, f.evidence, label, f.source_url
     )
+    all_lines[#all_lines + 1] = bullet
+    local bucket = by_cat[cat_idx[f.category] or 1]
+    bucket[#bucket + 1] = bullet
   end
-  lines[#lines + 1] = ""
+  all_lines[#all_lines + 1] = ""
+end
+
+for i = 1, #cats do
+  if #by_cat[i] == 3 then
+    by_cat[i][4] = "_No raw scout facts were tagged to this category._"
+  end
+  store.write("raw-cat-" .. i .. ".md", table.concat(by_cat[i], "\n") .. "\n")
 end
 
 local known_list = json.array()
 for u in pairs(known) do known_list[#known_list + 1] = u end
 var.raw_fact_count = n
-store.write("raw-research.md", table.concat(lines, "\n"))
+store.write("raw-research.md", table.concat(all_lines, "\n"))
 store.write("known-urls.json", json.encode(known_list))
 ```
 
 ### Tracks
+
+Ordinary company research pulls press releases and headline financials while missing the silent structural observables Great Founder Theory actually tests - borrowed versus owned power, skill transfer to successors, newcomer retention, tacit-knowledge bottlenecks, and capital consumption masked by stable surface metrics. These eight tracks reverse-engineer all forty-five diagnostic tests into neutral, single-track shopping lists so each scout sees only ~60 words of concrete factual targets without ever seeing diagnostic jargon.
+
+---
 
 1. **Identity, Founding, Mission & Actual Output:** Founding year, founders, original institutional model or predecessor entities copied (if any), stated mission vs. observable primary outputs and products today, core user/customer base (who would be disrupted within 6 months if the entity vanished), and documented process reviews, reorganizations, or product renewals in recent years.
 2. **Ownership, Governance, Leadership & Succession:** Equity ownership breakdown, voting rights, boards, trusts, foundations, or profit-transfer pledges; central decision-maker(s) and major strategic or novel moves in the past 3 years; founder/CEO tenure, deputy roles, past leadership transitions, and succession plans; sources of authority or assets that external parties can revoke vs. owned outright; who gets promoted or recognized internally vs. who builds core output; alignment between stated mission and major capital/resource allocation over the last 5 years.
@@ -318,15 +315,16 @@ store.write("known-urls.json", json.encode(known_list))
 
 ### Scout
 
-*Explore one research track within `min_s` to `max_s` searches and up to **5** HTML fetches, writing verified facts to `research-<index>.json`.*
+Investigate a single structural angle in isolation using multi-step lead following. Because downstream diagnostic tests amplify any spin in the dossier, scouts record only dated, quantified facts and are shared-prefix ordered so invariant rules stay cached across all parallel arms.
 
 ---
 
 ```lua
--- Load per-track search budget and optional neutralized focus for this scout.
+-- Load per-track search budget, categories guide, and optional track focus.
 local tp = var.plan.tracks[tostring(sys.index)]
 min_s = tp and tp.min_searches or var.plan.min_searches
 max_s = tp and tp.max_searches or var.plan.max_searches
+categories_guide = prompt.section("/Evidence/Categories")
 extra_focus = tp and ("\nAdditional Track Focus: " .. tp.focus .. "\n") or ""
 if sys.index == 8 and #var.plan.sources > 0 then
   extra_focus = extra_focus
@@ -335,18 +333,21 @@ if sys.index == 8 and #var.plan.sources > 0 then
 end
 ```
 
-You are a Research Scout investigating **{{ var.entity }}** ({{ var.identity.entity_type }} - {{ var.identity.domain }}).
+You are a Research Scout investigating **{{ var.entity }}** ({{ var.identity.domain }}).
 
 Today's date: {{ sys.when }}
 
 Baseline:
 {{ var.identity.summary }}
 
+Evidence Categories (tag each `record_fact` call to the single best-fitting category name):
+{{ categories_guide }}
+
 Rules:
 - Start broad, then run follow-up searches on specific names, subsidiaries, executives, filings, figures, and events up to {{ sys.when }}.
 - Search results already carry rich snippets. Fetch at most **5** high-value HTML pages when exact figures are missing from snippets, and skip PDF URLs.
 - Prefer primary records (government registries, SEC EDGAR, Form 990, court dockets, audited reports, regulator studies) over SEO blogs or filing summaries.
-- Call `record_fact` as you verify each fact rather than waiting until the end.
+- Call `record_fact` as you verify each fact rather than waiting until the end, tagging `category` to the single category above where the fact primarily belongs (even when uncovered on a different search track).
 - Record dry, concrete facts: dates, as-of years, dollar figures, shares, headcounts, named actors, governance rules, contract terms, and dated legal or operational events.
 - Strip all spin, praise, blame, and diagnostic labels (never write "monopolistic", "lock-in", "cargo cult", "captured", "visionary", or "toxic"). Attribute allegations and employee reports to who said them and when.
 - Cite only public HTTPS URLs seen in your tool results, then call `finish`.
@@ -359,6 +360,12 @@ Rules:
 ```lua
 -- Explore with capped web_search / web_fetch wrappers, scrub URLs, and save.
 local lib = require("/Lib")
+local cats = lib.parse_categories(
+  prompt.section("/Evidence/Categories", "list").items
+)
+local cat_names = {}
+for i, c in ipairs(cats) do cat_names[i] = c.name end
+
 local web = lib.offer_web(max_s, 5)
 local facts = {}
 
@@ -368,13 +375,21 @@ end
 
 tools.offer(tools.adhoc({
   name = "record_fact",
-  description = "Record one stone-cold neutral fact with concrete specifics and public URL",
+  description = "Record one neutral verified fact tagged to its primary category",
   parameters = {
-    claim = "string",
-    evidence = "string",
-    source_title = "string",
-    source_site = "string",
-    source_url = "string",
+    type = "object",
+    additionalProperties = false,
+    required = {
+      "category", "claim", "evidence", "source_title", "source_site", "source_url",
+    },
+    properties = {
+      category = { type = "string", enum = cat_names },
+      claim = { type = "string" },
+      evidence = { type = "string" },
+      source_title = { type = "string" },
+      source_site = { type = "string" },
+      source_url = { type = "string" },
+    },
   },
 }, function(a)
   local canon, err = urls.canonical(a.source_url)
@@ -414,77 +429,129 @@ return "ok"
 
 ## Evidence
 
-*Reconcile contradictions, classify `var.market_structure` and `var.operating_mechanism` through the numbered funnels, and assemble `evidence.md`.*
+Turn raw scout notes into a verified, contradiction-free dossier and classify the subject's economic structure. Consolidating one small topic packet per worker prevents the output fatigue and missed contradictions that occur when a single call tries to synthesize a hundred facts at once, and separating classification into its own pass afterwards lets the economic funnels run on clean, settled evidence.
 
 ---
 
 ```lua
-raw_bundle = store.read("raw-research.md")
-categories_guide = prompt.section("Categories")
-market_structures_guide = prompt.section("Market Structures")
-operating_mechanisms_guide = prompt.section("Operating Mechanisms")
+-- Fan out across the 7 category packets, run Classify, and assemble evidence.md.
+local lib = require("/Lib")
+local cats = lib.parse_categories(prompt.section("Categories", "list").items)
+tasks.fanout("Consolidate", cats)
+
+local body_parts, labels_by_url, raw_urls = {}, {}, {}
+local total = 0
+for i, c in ipairs(cats) do
+  local part = json.decode(store.read("evidence-cat-" .. i .. ".json"))
+  total = total + #part.bullets
+  for _, u in ipairs(part.urls) do raw_urls[#raw_urls + 1] = u end
+  for u, lbl in pairs(part.labels) do
+    if not labels_by_url[u] then labels_by_url[u] = lbl end
+  end
+  body_parts[#body_parts + 1] = string.format("## %d. %s\n", i, c.name)
+  body_parts[#body_parts + 1] = #part.bullets == 0
+    and "_No verified public facts established in this category._"
+    or table.concat(part.bullets, "\n")
+  body_parts[#body_parts + 1] = ""
+end
+
+local body_md = table.concat(body_parts, "\n")
+store.write("evidence-body.md", body_md)
+call("Classify")
+
+local mkt = json.decode(store.read("classification.json"))
+var.market_structure = mkt.market_structure
+var.structure_justification = mkt.structure_justification
+var.operating_mechanism = mkt.operating_mechanism
+var.mechanism_justification = mkt.mechanism_justification
+var.overview = mkt.overview
+
+local unique_urls = urls.dedup(raw_urls, {
+  canonicalize = true,
+  public_only = true,
+  drop_invalid = true,
+})
+local source_lines = {}
+for _, u in ipairs(unique_urls) do
+  source_lines[#source_lines + 1] = string.format(
+    "- [%s](%s)", labels_by_url[u] or u, u
+  )
+end
+
+local inst_flag = var.identity.is_institution and "yes" or "no"
+local doc = {
+  "# Evidence Packet: " .. var.entity,
+  "",
+  "- **Institution:** " .. inst_flag,
+  "- **Domain:** " .. var.identity.domain,
+  "- **Market Structure:** **" .. mkt.market_structure .. "** - "
+    .. mkt.structure_justification,
+  "- **Operating Mechanism:** **" .. mkt.operating_mechanism .. "** - "
+    .. mkt.mechanism_justification,
+  "- **Overview:** " .. mkt.overview,
+  "",
+  body_md,
+  "## Source Log\n\n" .. table.concat(source_lines, "\n"),
+}
+store.write("evidence.md", table.concat(doc, "\n") .. "\n")
+var.evidence_facts = total
+var.evidence_sources = #unique_urls
 ```
 
-Verify, deduplicate, and consolidate the scout findings on **{{ var.entity }}** into the Evidence Packet, and classify its market structure and operating mechanism.
+### Consolidate
 
-Today's date: {{ sys.when }}
-Subject: {{ var.entity }} ({{ var.identity.entity_type }} - {{ var.identity.domain }})
-Baseline: {{ var.identity.summary }}
+Audit, cross-check, and distill one topic's raw findings into tight, neutral dossier bullets. Focusing on ~15 related facts at a time puts conflicting numbers from different scouts side-by-side and keeps the workload light enough for smaller models to run reliably without dropping links or inventing URLs.
 
-Categories:
-{{ categories_guide }}
-
-Market Structures:
-{{ market_structures_guide }}
-
-Operating Mechanisms:
-{{ operating_mechanisms_guide }}
-
-{{ raw_bundle }}
-
-Rules:
-1. **Reconcile conflicts:** When scouts disagree on numbers, dates, or denominators (such as route-miles vs. train-miles or different fiscal years), or when a key claim rests on one secondary blog, use up to **5** `web_search` queries and **4** HTML `web_fetch` calls (skipping PDFs) to check primary records. Drop unverified claims and keep numbers consistent across categories.
-2. **Atomic bullets (40 to 90 words, 40 to 55 total):** Put one clear factual point in each `record_evidence` call (1 to 3 sentences) with as-of years on metrics. End every bullet with parenthetical Markdown links like ([Title - site](https://...), [Title - site](https://...)) using only URLs from the raw findings or your verification calls.
-3. **Calibrate `single_source`:** Set `single_source` to `false` only when backed by an official primary record (government, regulator, court, SEC/990 filing, audited annual report, or primary charter) or by **2+** sources with independent underlying reporting. Set `single_source` to `true` when backed by one secondary source, or when multiple links repeat the same study, press release, government report mirror, Wikipedia redirect, company promo page, or filing-summary blog.
-4. **Stay neutral:** Write dry dossier prose using spaced ASCII dashes ( - ), commas, or parentheses. Strip evaluative adjectives and diagnostic terms ("monopolistic", "lock-in", "cargo cult", "captured", "visionary", "toxic"). Keep Category 7 focused on institutional, legal, regulatory, and operational events rather than personal matters or minor social-media complaints.
-5. **Run both funnels:** Call `set_market_structure` once. Walk **Market Structures** from top to bottom and stop at the first YES; walk **Operating Mechanisms** from top to bottom and stop at the first YES. Answer each winning **Test** directly in its justification, and write a 2 to 3 sentence neutral `overview` with the latest verified figures as of {{ sys.when }}.
-6. Call `finish` once all categories and `set_market_structure` are recorded.
+---
 
 ```lua
--- Consolidate verified facts, classify both funnels, and write evidence.md.
-local lib = require("/Lib")
-local categories = prompt.section("Categories", "list").items
-local structures = lib.extract_slugs(
-  prompt.section("Market Structures", "list").items, "Market Structures"
-)
-local mechanisms = lib.extract_slugs(
-  prompt.section("Operating Mechanisms", "list").items, "Operating Mechanisms"
-)
+cat_info = json.decode(json.encode(item))
+cat_name = cat_info.name
+cat_scope = cat_info.scope
+raw_packet = store.read("raw-cat-" .. sys.index .. ".md")
+```
 
+Verify, deduplicate, and consolidate the raw scout facts below for **{{ var.entity }}** ({{ var.identity.domain }}).
+
+Today's date: {{ sys.when }}
+Baseline: {{ var.identity.summary }}
+
+Rules:
+1. **Reconcile conflicts:** If scouts disagree on numbers, dates, or denominators, or if an important structural claim rests on one weak blog, use up to **2** `web_search` queries and **2** HTML `web_fetch` calls (skipping PDFs) to check primary records. Drop claims that cannot be verified or that belong outside this category's scope.
+2. **Write 5 to 8 atomic bullets (40 to 85 words each):** Put one distinct factual point in each `record_evidence` call (1 to 3 sentences) with as-of years on metrics. End every bullet with parenthetical Markdown links like ([Title - site](https://...), [Title - site](https://...)) using only URLs from the packet below or your verification calls.
+3. **Calibrate `single_source`:** Set `single_source` to `false` only when backed by an official primary record (government, regulator, court, SEC/990 filing, audited annual report, or primary charter) or by **2+** sources with independent underlying reporting. Set `single_source` to `true` when backed by one secondary source, or when multiple links repeat the same study, press release, government report mirror, Wikipedia redirect, company promo page, or filing-summary blog.
+4. **Stay neutral:** Write dry dossier prose using spaced ASCII dashes ( - ), commas, or parentheses. Strip evaluative adjectives and diagnostic terms ("monopolistic", "lock-in", "cargo cult", "captured", "visionary", "toxic").
+
+**Category #{{ sys.index }} Assignment: {{ cat_name }}**
+Scope (keep only facts belonging here): {{ cat_scope }}
+
+{{ raw_packet }}
+
+Call `record_evidence` for each consolidated bullet in this category, then call `finish`.
+
+```lua
+-- Verify and record bullets for this single category into evidence-cat-<index>.json.
+local lib = require("/Lib")
 local known_urls = {}
 for _, u in ipairs(json.decode(store.read("known-urls.json"))) do
   known_urls[u] = true
 end
-lib.offer_web(5, 4, known_urls)
+lib.offer_web(2, 2, known_urls)
 
-local buckets, labels_by_url, raw_urls = {}, {}, {}
-for _, c in ipairs(categories) do buckets[c] = {} end
-local mkt, total = nil, 0
+local bullets, raw_urls, labels = json.array(), json.array(), {}
+local has_raw = not raw_packet:find("_No raw scout facts were tagged", 1, true)
 
 tools.offer(tools.adhoc({
   name = "record_evidence",
   description = "Record one verified atomic neutral fact with inline public links",
   parameters = {
-    type = "object",
-    additionalProperties = false,
-    required = { "category", "fact", "single_source" },
-    properties = {
-      category = { type = "string", enum = categories },
-      fact = { type = "string" },
-      single_source = { type = "boolean" },
-    },
+    fact = "string",
+    single_source = "boolean",
   },
 }, function(a)
+  if #bullets >= 10 then
+    return "Category cap reached (10 bullets). Call finish now."
+  end
   local matched, bad_url = false, nil
   local fact_text = lib.clean_line(a.fact)
   local rewritten = fact_text:gsub("%[([^%]]+)%](%b())", function(label, paren)
@@ -503,13 +570,13 @@ tools.offer(tools.adhoc({
       return ""
     end
     if not known_urls[canon] then
-      bad_url = "unobserved URL (copy verbatim from raw findings or verification): "
+      bad_url = "unobserved URL (copy verbatim from packet or verification): "
         .. raw_u
       return ""
     end
     matched = true
     raw_urls[#raw_urls + 1] = canon
-    if not labels_by_url[canon] then labels_by_url[canon] = label end
+    if not labels[canon] then labels[canon] = label end
     return string.format("[%s](%s)", label, canon)
   end)
   if bad_url then return bad_url end
@@ -517,11 +584,69 @@ tools.offer(tools.adhoc({
     return "fact must include at least one inline public [Title - site](https://...) link"
   end
   local suffix = a.single_source and " *(single-source)*" or ""
-  buckets[a.category][#buckets[a.category] + 1] = "- " .. rewritten .. suffix
-  total = total + 1
-  return "recorded #" .. total
+  bullets[#bullets + 1] = "- " .. rewritten .. suffix
+  return "recorded #" .. #bullets
 end))
 
+tools.offer(tools.adhoc({
+  name = "finish",
+  description = "Finalize consolidated bullets for this category",
+}, function()
+  if has_raw and #bullets == 0 then
+    return "Record at least 1 verified bullet from the packet before finishing."
+  end
+  models.stop()
+  return "done"
+end))
+
+messages:user(prose)
+models.loop()
+store.write("evidence-cat-" .. sys.index .. ".json", json.encode({
+  bullets = bullets,
+  urls = raw_urls,
+  labels = labels,
+}))
+return "ok"
+```
+
+### Classify
+
+Determine the subject's competitive structure and operating mechanism from the settled dossier. Splitting these two orthogonal dimensions into ordered first-match funnels - sharpest legal and structural tests at the top, broadest fallbacks at the bottom - eliminates boundary flip-flopping across runs.
+
+---
+
+```lua
+market_structures_guide = prompt.section("../Market Structures")
+operating_mechanisms_guide = prompt.section("../Operating Mechanisms")
+evidence_body = store.read("evidence-body.md")
+```
+
+Classify **{{ var.entity }}** ({{ var.identity.domain }}) using the verified evidence below and call `set_market_structure` once.
+
+Today's date: {{ sys.when }}
+
+Market Structures:
+{{ market_structures_guide }}
+
+Operating Mechanisms:
+{{ operating_mechanisms_guide }}
+
+Verified Evidence:
+{{ evidence_body }}
+
+Walk **Market Structures** from top to bottom and stop at the first YES; walk **Operating Mechanisms** from top to bottom and stop at the first YES. Answer each winning **Test** directly with verified figures in its justification, and write a 2 to 3 sentence neutral `overview` summarizing the subject as of {{ sys.when }} (using spaced ASCII dashes and no line breaks).
+
+```lua
+-- Classify market structure and operating mechanism in one clean round.
+local lib = require("/Lib")
+local structures = lib.extract_slugs(
+  prompt.section("../Market Structures", "list").items, "Market Structures"
+)
+local mechanisms = lib.extract_slugs(
+  prompt.section("../Operating Mechanisms", "list").items, "Operating Mechanisms"
+)
+
+local mkt = nil
 tools.offer(tools.adhoc({
   name = "set_market_structure",
   description = "Record funnel-tested market structure, operating mechanism, and overview",
@@ -551,79 +676,26 @@ tools.offer(tools.adhoc({
     mechanism_justification = lib.clean_line(a.mechanism_justification),
     overview = lib.clean_line(a.overview),
   }
-  return "recorded"
-end))
-
-tools.offer(tools.adhoc({
-  name = "finish",
-  description = "Finalize Evidence Packet",
-}, function()
-  if total < 20 then
-    return string.format(
-      "Only %d facts recorded; consolidate the full verified set first.",
-      total
-    )
-  end
-  if not mkt then return "Call set_market_structure before finishing." end
   models.stop()
-  return "done"
+  return "recorded"
 end))
 
 messages:user(prose)
 models.loop(models.get("strong"))
-
-var.market_structure = mkt.market_structure
-var.structure_justification = mkt.structure_justification
-var.operating_mechanism = mkt.operating_mechanism
-var.mechanism_justification = mkt.mechanism_justification
-var.overview = mkt.overview
-
-local unique_urls = urls.dedup(raw_urls, {
-  canonicalize = true,
-  public_only = true,
-  drop_invalid = true,
-})
-local source_lines = {}
-for _, u in ipairs(unique_urls) do
-  source_lines[#source_lines + 1] = string.format(
-    "- [%s](%s)", labels_by_url[u] or u, u
-  )
-end
-
-local doc = {
-  "# Evidence Packet: " .. var.entity,
-  "",
-  "- **Entity Type:** " .. var.identity.entity_type,
-  "- **Domain:** " .. var.identity.domain,
-  "- **Market Structure:** **" .. mkt.market_structure .. "** - "
-    .. mkt.structure_justification,
-  "- **Operating Mechanism:** **" .. mkt.operating_mechanism .. "** - "
-    .. mkt.mechanism_justification,
-  "- **Overview:** " .. mkt.overview,
-  "",
-}
-for idx, c in ipairs(categories) do
-  doc[#doc + 1] = string.format("## %d. %s\n", idx, c)
-  doc[#doc + 1] = #buckets[c] == 0
-    and "_No verified public facts established in this category._"
-    or table.concat(buckets[c], "\n")
-  doc[#doc + 1] = ""
-end
-doc[#doc + 1] = "## Source Log\n\n" .. table.concat(source_lines, "\n")
-store.write("evidence.md", table.concat(doc, "\n") .. "\n")
-var.evidence_facts = total
-var.evidence_sources = #unique_urls
+assert(mkt, "Classify ended without recording market structure")
+store.write("classification.json", json.encode(mkt))
+return "ok"
 ```
 
 ### Categories
 
-- Identity & Founding
-- Ownership, Governance & Leadership
-- Economics, Pricing & Capital
-- Market Structure, Competitors & Switching
-- Internal Culture, Talent & Information
-- Ecosystem, Supply Chain & Technology
-- Regulation, Litigation, Incidents & Geopolitics
+- **Identity & Founding** - Founding date, founders, headquarters, legal form, stated mission, core products/outputs, primary user base, and major acquisitions or reorganizations.
+- **Ownership, Governance & Leadership** - Equity stakes, voting control, boards, charters, profit-transfer or foundation ties, executive transitions, and succession structure.
+- **Economics, Pricing & Capital** - Revenue, margins, segment mix, pricing and contract terms, subsidies or grants, R&D and infrastructure investment, reserves, and backlogs.
+- **Market Structure, Competitors & Switching** - Market shares, named rivals, switching barriers, proprietary standards or workflows, and network effects.
+- **Internal Culture, Talent & Information** - Headcount, role structure, compensation model, hiring and onboarding, retention/turnover, tacit-knowledge or geographic concentration, and internal review/audit processes.
+- **Ecosystem, Supply Chain & Technology** - Critical upstream suppliers/licensors, cloud/platform/payment gatekeepers, technical architecture, open standards, and emerging technology shifts.
+- **Regulation, Litigation, Incidents & Geopolitics** - Licensing and oversight regimes, lobbying, sanctions/export controls, enforcement orders, lawsuits, major outages, and institutional controversies (excluding personal matters and minor social-media complaints).
 
 ### Market Structures
 
@@ -649,13 +721,11 @@ Evaluate the items below in order from top to bottom and stop at the **first** i
 
 ## Theoretical Foundation
 
-*Season the 45-test Great Founder Theory battery with up to **5** domain-specific diagnostics (capping the battery at **50**). Runs behind a strict pre-Evidence firewall so every added test is an honest a priori hypothesis rather than a hindsight fit.*
+Season the universal battery with up to **5** domain-specific tests (capping the full battery at **50**). Keeping this stage blind to the detailed dossier forces every added test to stand as an honest *a priori* hypothesis rather than a post-hoc rationalization of facts already found.
 
-*Design notes from 109 candidates tested across 15 organizations:*
-- **Cap at 5 (50 total):** Clean public-evidence hits averaged 71% and peaked at 4-6 tests per organization; beyond 5, candidates slid into GFT duplicates, split KPIs, or ivory-tower theory.
-- **Steer away up front, over-generate 8 to 10, then gate:** Roughly half of first-hit papers duplicate existing GFT tests (**#4, #6, #8, #15, #18, #19, #21, #22, #23, #26, #28, #30, #33, #37, #43**). Showing the 45-test index first, requiring `nearest_gft_id` + `delta`, and trimming 8-10 candidates in **Gate** consistently yields 5 sharp survivors.
-- **Pre-Evidence firewall + single-entity observability:** Passing only `market_structure`, `operating_mechanism`, and the pre-research `summary` blocks number retrofitting, while requiring published single-entity records eliminates macro-series and microdata blind spots.
-- **Quality first, cluster funnel second:** Discovery stays bucket-blind; **Gate** ranks the top **5** on test quality and core-business materiality first, then places every winner through the widened funnel in **The Six Clusters** (primary items cover ~97% of winners; the widened tail gives technical-artifact and charter tests a deterministic home).
+- **Why cap at 5:** Across 109 candidates tested on 15 organizations, genuine net-new public-record hits peaked at 4 to 6 per subject (71% hit rate); pushing past 5 consistently produced duplicates of the universal battery, split KPIs, or ivory-tower abstractions.
+- **Steer away up front, then over-generate and filter:** Roughly half of first-hit academic literature duplicates the core battery. Showing the existing battery up front, gathering **8 to 10** verified candidates across both sector law/plumbing and academic theory, and filtering down to **5** avoids both duplication and starvation.
+- **Single-entity observability:** Requiring published entity-level records eliminates the 27% scope-mismatch failure mode seen on public authorities, where famous macroeconomic or psychological papers lacked entity-level data.
 
 ---
 
@@ -675,14 +745,15 @@ Existing Great Founder Theory Battery (do not duplicate these mechanisms):
 Find **8 to 10** verified, net-new diagnostic candidates for this subject, then call `finish_discovery`:
 - **Search two angles** (up to **8** `web_search` queries and **3** HTML `web_fetch` calls; skip PDFs, Federal Register, and eCFR pages):
   1. **Domain rules (`domain_rule`):** Binding legal, tax, accounting, licensing, regulatory, or architectural rules that govern this sector (cite the underlying statute, regulation, license, or standard directly rather than a law-firm blog wrapper).
-  2. **Academic theory (`theory_prediction`):** Peer-reviewed or canonical papers matched to this subject's `entity_type`, `market_structure`, and `operating_mechanism`.
+  2. **Academic theory (`theory_prediction`):** Peer-reviewed or canonical papers matched to this subject's `is_institution` status, `market_structure`, and `operating_mechanism`.
 - **Verify every citation live:** Every `cite` (Author, "Title," Venue/Statute, Year) must appear in a search or fetch result from this stage - never from memory.
 - **Write clean, observable tests:** Test this specific subject using published single-entity records (filings, Form 990/10-K, OIG/GAO audits, charters, fee schedules, court dockets, or published summary reports - never macro time series, redacted tax schedules, internal factory microdata, or custom regressions over raw repos/trackers). Keep `confirm_if` and `falsify_if` to one primary observable condition each, use statutory/charter thresholds rather than invented round-number cutoffs, and do not copy baseline numbers into them.
 - **One mechanism per candidate:** Avoid compound "A and B" tests and put secondary metrics in `how`. Use `gap` only for a structural blind spot the test leaves unmeasured (or `""`).
 
 Subject Profile:
 - **Today's date:** {{ sys.when }}
-- **Subject:** {{ var.entity }} ({{ var.identity.entity_type }} - {{ var.identity.domain }})
+- **Subject:** {{ var.entity }} ({{ var.identity.domain }})
+- **Institution:** {{ var.identity.is_institution }}
 - **Market Structure:** {{ var.market_structure }}
 - **Operating Mechanism:** {{ var.operating_mechanism }}
 - **Baseline:** {{ var.identity.summary }}
@@ -782,7 +853,7 @@ store.write("theoretical-foundation.md", table.concat(md, "\n") .. "\n")
 
 ### Gate
 
-*Rank the candidate pool in a fresh VM to pick the strongest **5** diagnostics first, then assign each winner to a cluster through the funnel.*
+Select the sharpest domain tests in a clean context and place each winner into its structural cluster. Judging candidate quality before considering buckets prevents strong technical-artifact or charter tests from being penalized over awkward cluster fit, while the widened tail of the cluster funnel gives those ~3% edge cases a deterministic home.
 
 ---
 
@@ -809,7 +880,7 @@ Compare all candidates head-to-head and keep at most **5** winners:
 **Place Each Winner via the Cluster Funnel:**
 For each winner, judge strictly from `when`, `how`, and `confirm_if` (ignoring `nearest_gft_id`), walk **Diagnostic Clusters** in order from top to bottom, and stop at the first YES.
 
-Subject: {{ var.entity }} ({{ var.identity.entity_type }} - {{ var.identity.domain }})
+Subject: {{ var.entity }} ({{ var.identity.domain }}) | Institution: {{ var.identity.is_institution }}
 Market Structure: {{ var.market_structure }} | Operating Mechanism: {{ var.operating_mechanism }}
 
 Candidates:
@@ -861,7 +932,7 @@ return store.read("evidence.md")
 
 ## Lib
 
-*Shared Lua helpers loaded via `require("/Lib")` (placed after **Output** returns so the top-level walk never executes it).*
+Centralize mechanical text, schema, and bounded-web helpers at the bottom of the file so stage blocks stay short and focused on orchestration. Placing library sections after the final output return keeps the top-level section walk from entering them.
 
 ---
 
@@ -891,6 +962,16 @@ function M.extract_slugs(items, label)
       label .. " item missing leading `slug`"
     )
     out[#out + 1] = slug
+  end
+  return out
+end
+
+function M.parse_categories(items)
+  local out = {}
+  for _, item in ipairs(items) do
+    local name, scope = item:match("^%*%*([^%*]+)%*%*%s*%-%s*(.+)$")
+    assert(name and scope, "Categories item missing **Name** - scope: " .. item)
+    out[#out + 1] = { name = name, scope = scope }
   end
   return out
 end
