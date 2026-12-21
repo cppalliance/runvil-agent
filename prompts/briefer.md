@@ -74,7 +74,7 @@ Rules:
   - `canonical_name`: verified official or canonical name
   - `entity_type`: one exact value from the allowed list above
   - `domain`: primary sector or domain in plain words
-  - `summary`: strictly neutral single-paragraph factual baseline in 120 to 200 words using the latest available figures as of {{ sys.when }} (founding date, founders, headquarters, legal/ownership form, core activity, approximate scale). Zero evaluative adjectives; spaced plain ASCII dashes (` - `) only; no newlines.
+  - `summary`: strictly neutral single-paragraph factual baseline in 120 to 200 words using the latest available figures as of {{ sys.when }} (founding date, founders, headquarters, legal/ownership form, core activity, approximate scale). Zero evaluative adjectives; spaced plain ASCII dashes ( - ) only; no newlines.
 
 ```lua
 -- Confirm canonical entity into var.identity, or exit early if ambiguous.
@@ -171,10 +171,10 @@ Research Tracks (numbered 1 to 8):
 
 De-biasing and routing rules:
 - User guidance is never a conclusion to adopt. Strip all loaded framing, praise, blame, or assumed verdicts and rewrite research or analytical angles as neutral, falsifiable questions.
-- `set_budget(min_searches, max_searches)`: override default `3..5` per-track search budget only if the user asked for a quick pass (`2..3`) or deep dive (`6..10`).
-- `focus_track(track, focus, min_searches, max_searches)`: route a topic-specific research angle to ONLY the 1 or 2 numbered tracks (`1..8`) where it directly belongs, optionally adjusting that track's budget (up to `10`).
+- `set_budget(min_searches, max_searches)`: override default **3 to 5** per-track search budget only if the user asked for a quick pass (**2 to 3**) or deep dive (**6 to 10**).
+- `focus_track(track, focus, min_searches, max_searches)`: route a topic-specific research angle to ONLY the 1 or 2 numbered tracks (**1 to 8**) where it directly belongs, optionally adjusting that track's budget (up to **10**).
 - `add_source_hint(kind, target, note)`: record any explicit URL or local file path named by the user.
-- `add_analytic_focus(stage, focus)`: record comparisons, theoretical angles, or neutral hypotheses for `stage = "lenses"` or `"diagnosis"`.
+- `add_analytic_focus(stage, focus)`: record comparisons, theoretical angles, or neutral hypotheses for `stage` set to `"lenses"` or `"diagnosis"`.
 - `add_writing_note(note)`: record output formatting, length, or prediction-horizon requests so they stay out of research and diagnosis.
 
 ```lua
@@ -263,13 +263,13 @@ var.plan = plan
 
 ## Research
 
-*Fan out 8 parallel scouts (`tasks.concurrency(4)`) across the structural tracks in `### Tracks`, then combine their disjoint `store` files into `raw-research.md` and `known-urls.json`.*
+*Fan out 8 parallel scouts (`tasks.concurrency(4)`) across the structural tracks in **Tracks**, then combine their disjoint `store` files into `raw-research.md` and `known-urls.json`.*
 
 *Empirical design notes (measured across 25 live runs on 15 organizations - do not regress):*
-- **Why `3..5` searches + `tasks.concurrency(4)` + `web_fetch(max_chars = 12000)`:** At `3..8` searches with 8-wide concurrency, scouts maxed out at 64-73 searches (`839 KB` of raw search JSON re-sent ~5.2x across turns) and tripped provider 3M-TPM windows without improving primary-source coverage. Dropping the default to `3..5` searches with `concurrency(4)` cut search payloads ~46% while preserving 71-90% core-fact recall across repeat runs.
-- **Why cross-scout URL overlap is an echo-chamber warning, not a corroboration score:** Across orthogonal tracks, multi-arm URL hits (`6-25%` of URLs) skew heavily toward Wikipedia and secondary overview blogs, while primary `.gov`, SEC, and court filings surface in 1 specialist arm (`arms = 1`). Never boost confidence purely from cross-arm URL count.
+- **Why 3 to 5 searches + `tasks.concurrency(4)` + `web_fetch` (`max_chars` = 12000):** At **3 to 8** searches with 8-wide concurrency, scouts maxed out at 64-73 searches (839 KB of raw search JSON re-sent ~5.2x across turns) and tripped provider 3M-TPM windows without improving primary-source coverage. Dropping the default to **3 to 5** searches with `tasks.concurrency(4)` cut search payloads ~46% while preserving 71-90% core-fact recall across repeat runs.
+- **Why cross-scout URL overlap is an echo-chamber warning, not a corroboration score:** Across orthogonal tracks, multi-arm URL hits (6-25% of URLs) skew heavily toward Wikipedia and secondary overview blogs, while primary government, SEC, and court filings surface in 1 specialist arm (single-arm hits). Never boost confidence purely from cross-arm URL count.
 - **Why guidance is sliced per-track rather than broadcast:** Sending raw user focus to all 8 arms caused every scout to pile onto the same topic; routing neutralized questions to only the 1-2 matching tracks keeps the other tracks independent.
-- **Why scouts block `.pdf` `web_fetch` and enforce hard caps:** `web/fetch` rejects `application/pdf` deterministically (burning 18 wasted calls in a 5-run sample), and prose-only caps let 30% of scouts exceed 5 fetches.
+- **Why scouts block PDF `web_fetch` calls and enforce hard caps:** `web/fetch` rejects PDF responses deterministically (burning 18 wasted calls in a 5-run sample), and prose-only caps let 30% of scouts exceed 5 fetches.
 
 ---
 
@@ -320,7 +320,7 @@ store.write("known-urls.json", json.encode(known_list))
 
 ### Scout
 
-*Worker section invoked by `tasks.fanout`: explores one structural track within hard `min_s..max_s` search and `<= 5` fetch budgets, rejects `.pdf` fetches and non-public URLs, and writes `research-<index>.json` to `store`.*
+*Worker section invoked by `tasks.fanout`: explores one structural track within hard `min_s` to `max_s` search and 5-page fetch budgets, rejects PDF fetches and non-public URLs, and writes `research-<index>.json` to `store`.*
 
 ---
 
@@ -346,12 +346,12 @@ Baseline Identity:
 
 Exploration & Neutrality Rules:
 - **Search strategy:** Start broad, then run follow-up searches on specific names, subsidiaries, executives, filings, figures, or incidents you uncover, always checking for the latest figures and leadership transitions up to {{ sys.when }}.
-- **Selective `web_fetch` (hard-capped at 5 HTML pages):** `web_search` already includes rich snippets. Call `web_fetch` only on the highest-value primary HTML pages missing exact figures from snippets. **Never call `web_fetch` on `.pdf` URLs** (it cannot parse PDFs; use search snippets or HTML summaries instead).
-- **Prefer primary sources:** Prefer official filings (`.gov`, SEC EDGAR, Form 990, court dockets, official press releases, annual reports, regulator studies) over secondary SEO blogs or AI filing-wrapper sites.
+- **Selective `web_fetch` (hard-capped at 5 HTML pages):** `web_search` already includes rich snippets. Call `web_fetch` only on the highest-value primary HTML pages missing exact figures from snippets. **Never call `web_fetch` on PDF URLs** (it cannot parse PDFs; use search snippets or HTML summaries instead).
+- **Prefer primary sources:** Prefer official filings (government domains, SEC EDGAR, Form 990, court dockets, official press releases, annual reports, regulator studies) over secondary SEO blogs or AI filing-wrapper sites.
 - **Record facts incrementally:** Call `record_fact(claim, evidence, source_title, source_site, source_url)` as you verify facts rather than saving everything for one giant batch at the end.
 - **Stone-cold facts only:** Record concrete, verifiable facts - dates, as-of years, dollar amounts, percentages, headcounts, named executives/entities, governance rules, contract mechanics, and dated regulatory/court events.
 - **Zero spin or jargon:** Strip all marketing praise, hostile op-ed spin, evaluative adjectives, and diagnostic labels (never write "monopolistic", "lock-in", "cargo cult", "captured", "visionary", "toxic"). If a claim is an allegation or employee report, state who alleged or reported it and when.
-- Never invent a fact or URL. Every `record_fact` call must cite a public `https://` URL you observed in tool results. Call `finish` when complete.
+- Never invent a fact or URL. Every `record_fact` call must cite a public HTTPS URL you observed in tool results. Call `finish` when complete.
 
 **Assignment for Scout #{{ sys.index }}:**
 - **Search budget:** Run between **{{ min_s }} and {{ max_s }}** `web_search` queries (hard-capped at {{ max_s }}).
@@ -445,13 +445,13 @@ Operating Mechanisms (numbered first-match funnel for `set_market_structure`):
 {{ raw_bundle }}
 
 Verification & Consolidation Protocol:
-1. **Audit contradictions, denominators, and single-source claims:** Where scouts report conflicting numbers, dates, shares, or denominators across tracks (for example, route-miles vs. train-miles, or 2024 vs. 2025 fiscal years), or where a major structural claim rests on a single secondary blog, run targeted `web_search` (up to 5 searches) / `web_fetch` (up to 4 HTML pages; never `.pdf` URLs) spot-checks to reconcile against primary records. Drop claims that cannot be verified and never emit contradictory figures across categories.
-2. **One atomic fact per bullet (40 to 90 words, target 40 to 55 bullets total):** Keep each `record_evidence` call focused on one distinct factual point in 1 to 3 crisp sentences, stating as-of years on every metric. End every bullet with parenthetical inline links formatted as `([Title - site](https://...), [Title - site](https://...))`, citing only exact URLs present in the raw findings above or returned by your verification calls.
+1. **Audit contradictions, denominators, and single-source claims:** Where scouts report conflicting numbers, dates, shares, or denominators across tracks (for example, route-miles vs. train-miles, or 2024 vs. 2025 fiscal years), or where a major structural claim rests on a single secondary blog, run targeted `web_search` (up to **5** searches) / `web_fetch` (up to **4** HTML pages; never PDF URLs) spot-checks to reconcile against primary records. Drop claims that cannot be verified and never emit contradictory figures across categories.
+2. **One atomic fact per bullet (40 to 90 words, target 40 to 55 bullets total):** Keep each `record_evidence` call focused on one distinct factual point in 1 to 3 crisp sentences, stating as-of years on every metric. End every bullet with parenthetical inline Markdown links formatted as ([Title - site](https://...), [Title - site](https://...)), citing only exact URLs present in the raw findings above or returned by your verification calls.
 3. **Strict `single_source` calibration:**
-   - Set `single_source = false` ONLY when backed by either (a) an official primary filing/regulator/court/statutory URL itself (`.gov`, SEC EDGAR, official court docket, official regulator study, or the subject's audited annual report/primary charter), OR (b) 2+ independent sources whose underlying data collection is distinct.
-   - Set `single_source = true` when backed by only one secondary source, or when multiple links merely mirror or summarize the same underlying study, press release, CRS/GAO report, Wikipedia redirect, subject-owned marketing page, or third-party SEC-summary blog (prefer the primary `.gov`/official URL over wrapper blogs whenever available).
-4. **Enforce stone-cold neutrality:** Every `fact` must read like a dry factual dossier using spaced plain ASCII dashes (` - `) or commas/parentheses for clauses (never em-dashes, double-dashes, or unspaced fused hyphens). Strip all evaluative adjectives, metaphors, value judgments, and diagnostic jargon (never write "monopolistic", "lock-in", "cargo cult", "captured", "visionary", "toxic"). In Category 7, focus on institutional, regulatory, legal, and operational incidents; omit private personal disclosures and trivial social-media complaints.
-5. **Classify via the two numbered funnels:** Call `set_market_structure(market_structure, structure_justification, operating_mechanism, mechanism_justification, overview)` once. Walk `Market Structures` items 1 through 8 in strict order and stop at the **first** item whose **Test** answers YES; then walk `Operating Mechanisms` items 1 through 4 in strict order and stop at the **first** item whose **Test** answers YES. Each justification must directly answer that item's **Test** with verified figures. Write `overview` as a fresh 2 to 3 sentence neutral factual summary using the latest verified figures as of {{ sys.when }} (no newlines).
+   - Set `single_source` to `false` ONLY when backed by either (a) an official primary filing/regulator/court/statutory URL itself (government domains, SEC EDGAR, official court docket, official regulator study, or the subject's audited annual report/primary charter), OR (b) 2+ independent sources whose underlying data collection is distinct.
+   - Set `single_source` to `true` when backed by only one secondary source, or when multiple links merely mirror or summarize the same underlying study, press release, CRS/GAO report, Wikipedia redirect, subject-owned marketing page, or third-party SEC-summary blog (prefer the primary government or official URL over wrapper blogs whenever available).
+4. **Enforce stone-cold neutrality:** Every `fact` must read like a dry factual dossier using spaced plain ASCII dashes ( - ) or commas/parentheses for clauses (never em-dashes, double-dashes, or unspaced fused hyphens). Strip all evaluative adjectives, metaphors, value judgments, and diagnostic jargon (never write "monopolistic", "lock-in", "cargo cult", "captured", "visionary", "toxic"). In Category 7, focus on institutional, regulatory, legal, and operational incidents; omit private personal disclosures and trivial social-media complaints.
+5. **Classify via the two numbered funnels:** Call `set_market_structure(market_structure, structure_justification, operating_mechanism, mechanism_justification, overview)` once. Walk **Market Structures** items 1 through 8 in strict order and stop at the **first** item whose **Test** answers YES; then walk **Operating Mechanisms** items 1 through 4 in strict order and stop at the **first** item whose **Test** answers YES. Each justification must directly answer that item's **Test** with verified figures. Write `overview` as a fresh 2 to 3 sentence neutral factual summary using the latest verified figures as of {{ sys.when }} (no newlines).
 6. Call `finish` once all categories have been populated with verified evidence and `set_market_structure` has been recorded.
 
 ```lua
@@ -599,9 +599,9 @@ local doc = {
   "",
   "- **Entity Type:** " .. var.identity.entity_type,
   "- **Domain:** " .. var.identity.domain,
-  "- **Market Structure:** `" .. mkt.market_structure .. "` - "
+  "- **Market Structure:** **" .. mkt.market_structure .. "** - "
     .. mkt.structure_justification,
-  "- **Operating Mechanism:** `" .. mkt.operating_mechanism .. "` - "
+  "- **Operating Mechanism:** **" .. mkt.operating_mechanism .. "** - "
     .. mkt.mechanism_justification,
   "- **Overview:** " .. mkt.overview,
   "",
@@ -653,13 +653,13 @@ Evaluate items 1 through 4 in strict order and stop at the **first** item whose 
 
 ## Theoretical Foundation
 
-*Lightly season the 45-test Great Founder Theory battery with up to 5 verified, net-new dynamic diagnostics (capping total diagnostics at 50) using a strict header-only Evidence Firewall so every added test remains a genuine a priori hypothesis.*
+*Lightly season the 45-test Great Founder Theory battery with up to **5** verified, net-new dynamic diagnostics (capping total diagnostics at **50**) using a strict header-only Evidence Firewall so every added test remains a genuine a priori hypothesis.*
 
 *Empirical design basis (109 citation-verified candidates tested across 15 diverse organizations - do not regress):*
-- **Hard cap of 5 (`<= 50` total):** Clean public-evidence hit rate averaged 71% (77/109) and peaked at 4-6 tests per org; slots past 5 reliably degraded into GFT overlap, KPI splitting, compound "A + B" padding, or ivory-tower abstractions.
-- **Guide away + over-generate (8-10) -> `### Gate` to `<= 5`:** Roughly 40-50% of first-hit literature duplicates baked-in GFT tests (`#4/#6/#8/#15/#18/#19/#21/#22/#23/#26/#28/#30/#33/#37/#43`). Leading with the static 45-test index, requiring an explicit `nearest_gft_id` + `delta`, and over-generating before gating guarantees up to 5 sharp survivors instead of starving to 2-3.
-- **Header-only firewall + Organizational Observability Gate:** Running after `## Evidence` supplies verified `market_structure` and `operating_mechanism` without exposing `evidence.md` facts. Requiring concrete single-entity public artifacts (`confirm_if` + `falsify_if`) eliminates the 27% level-of-analysis failure mode seen on public authorities (macro time series, redacted tax schedules, microdata, or internal psychology).
-- **Decoupled quality tournament + 9-step two-tier relaxation funnel (no `unclustered`):** Phase 1 discovers search-grounded candidates without prematurely forcing buckets; Phase 2 (`### Gate`, fresh context) first runs a bucket-blind quality tournament across all candidates (scoring binary `confirm_if`/`falsify_if` unambiguity, public observability, GFT delta, and structural stakes) to pick the top `<= 5` winners, and only then assigns every winner a home via the 9-step funnel (Steps 1-6 primary tests cover ~97% of winners; Steps 7-9 widened relaxation tests deterministically route technical-artifact constraints like codebase monoculture or ABI overhang without ever dropping a strong diagnostic).
+- **Hard cap of 5 (at most 50 total):** Clean public-evidence hit rate averaged 71% (77/109) and peaked at 4-6 tests per org; slots past 5 reliably degraded into GFT overlap, KPI splitting, compound "A + B" padding, or ivory-tower abstractions.
+- **Guide away + over-generate (8-10) -> Gate to at most 5:** Roughly 40-50% of first-hit literature duplicates baked-in GFT tests (**#4, #6, #8, #15, #18, #19, #21, #22, #23, #26, #28, #30, #33, #37, #43**). Leading with the static 45-test index, requiring an explicit `nearest_gft_id` + `delta`, and over-generating before gating guarantees up to **5** sharp survivors instead of starving to 2-3.
+- **Header-only firewall + Organizational Observability Gate:** Running after **Evidence** supplies verified `market_structure` and `operating_mechanism` without exposing `evidence.md` facts. Requiring concrete single-entity public artifacts (`confirm_if` + `falsify_if`) eliminates the 27% level-of-analysis failure mode seen on public authorities (macro time series, redacted tax schedules, microdata, or internal psychology).
+- **Decoupled quality tournament + 9-step two-tier relaxation funnel:** Phase 1 discovers search-grounded candidates without prematurely forcing buckets; Phase 2 (**Gate**, fresh context) first runs a bucket-blind quality tournament across all candidates (scoring binary `confirm_if`/`falsify_if` unambiguity, public observability, GFT delta, and structural stakes) to pick the top **5** winners, and only then assigns every winner a home via the 9-step funnel (Steps 1-6 primary tests cover ~97% of winners; Steps 7-9 widened relaxation tests deterministically route technical-artifact constraints like codebase monoculture or ABI overhang without ever dropping a strong diagnostic).
 
 ---
 
@@ -677,19 +677,19 @@ Existing Baked-In Great Founder Theory Battery (do NOT duplicate these mechanism
 {{ gft_index }}
 
 Discovery Protocol (Phase 1 - Over-Generate 8 to 10 Verified Net-New Candidates, Bucket-Blind):
-- **Dual search angles:** Run targeted `web_search` queries (up to 8 searches; up to 3 HTML `web_fetch` calls; never `.pdf`) across BOTH:
+- **Dual search angles:** Run targeted `web_search` queries (up to **8** searches; up to **3** HTML `web_fetch` calls; never PDF URLs) across BOTH:
   1. **Sector, legal, accounting, or statutory mechanics (`domain_rule`):** Binding structural rules specific to this domain (such as tax-exemption/payout rules, licensing/copyleft ceilings, shared-infrastructure dispatch rights, franchise/real-estate contract terms, protocol/codebase architecture constraints, or exchange/benchmark fee regimes) framed at the structural-regime level rather than obscure procedural sub-clauses.
   2. **Institutional and market-structure academic theory (`theory_prediction`):** Peer-reviewed or canonical papers matched to this entity's `entity_type`, `market_structure`, and `operating_mechanism` (never broad survey chapters or duplicates of the 45 tests above).
-- **Live citation verification only:** Every `cite` (`Author. "Title." Journal/Publisher or Statute/RFC, Year.`) MUST come directly from a `web_search` or `web_fetch` result returned in this section (never cite from memory; skip `web_fetch` on `ecfr.gov` and `federalregister.gov`, which serve bot CAPTCHAs, and rely on search snippets or regulator/law-firm HTML summaries).
+- **Live citation verification only:** Every `cite` (formatted as Author, "Title," Journal/Publisher or Statute/RFC, Year) MUST come directly from a `web_search` or `web_fetch` result returned in this section (never cite from memory; skip `web_fetch` on Electronic Code of Federal Regulations and Federal Register pages, which serve bot CAPTCHAs, and rely on search snippets or regulator/law-firm HTML summaries).
 - **Unambiguous two-sided testability (no pre-fitting):** Every candidate must test THIS confirmed entity and its direct interfaces using publicly observable single-entity records (filings, Form 990/10-K, OIG/GAO audits, bylaws/charters, pricing/fee schedules, court dockets, repository/node/conformance metrics). Write `confirm_if` and `falsify_if` as objective general thresholds/conditions - never copy specific facts or numbers from the baseline above into `confirm_if` or `falsify_if`. Reject macro-economy time series, redacted tax schedules, internal factory microdata, and unobservable psychological attitudes.
-- **One causal engine per candidate:** No compound "A and B" tests and no splitting a theory's KPI into a second candidate. Do not worry about cluster bucketing yet (`### Gate` assigns clusters after ranking quality).
-- Call `propose_candidate(...)` for **8 to 10** genuinely net-new verified candidates (each explicitly naming `nearest_gft_id` and its 1-sentence `delta` beyond that GFT test), then call `finish_discovery`.
+- **One causal engine per candidate:** No compound "A and B" tests and no splitting a theory's KPI into a second candidate. Do not worry about cluster bucketing yet (**Gate** assigns clusters after ranking quality).
+- Call `propose_candidate` for **8 to 10** genuinely net-new verified candidates (each explicitly naming `nearest_gft_id` and its 1-sentence `delta` beyond that GFT test), then call `finish_discovery`.
 
 Subject Profile (Strict Pre-Evidence Firewall - Zero Post-Research Leakage):
 - **Today's date:** {{ sys.when }}
 - **Subject:** {{ var.entity }} ({{ var.identity.entity_type }} - {{ var.identity.domain }})
-- **Market Structure:** `{{ var.market_structure }}`
-- **Operating Mechanism:** `{{ var.operating_mechanism }}`
+- **Market Structure:** {{ var.market_structure }}
+- **Operating Mechanism:** {{ var.operating_mechanism }}
 - **Pre-Research Baseline:** {{ var.identity.summary }}
 {{ lenses_focus }}
 
@@ -765,7 +765,7 @@ for _, item in ipairs(admitted) do
   local target_c = by_name[entry.cluster]
   target_c.tests[#target_c.tests + 1] = id
 
-  md[#md + 1] = string.format("## %d. %s (`%s`)", id, entry.name, entry.kind)
+  md[#md + 1] = string.format("## %d. %s (%s)", id, entry.name, entry.kind)
   md[#md + 1] = "- **Cluster:** " .. entry.cluster
   md[#md + 1] = "- **Cite:** " .. entry.cite
   md[#md + 1] = string.format(
@@ -787,7 +787,7 @@ store.write("theoretical-foundation.md", table.concat(md, "\n") .. "\n")
 
 ### Gate
 
-*Phase 2 child section invoked by `call("Gate")`: evaluates the raw candidate pool in a fresh VM by running a bucket-blind quality tournament first (selecting the top `<= 5` diagnostics purely on test sharpness, observability, GFT delta, and stakes) and then placing every winner deterministically via the 9-step two-tier cluster relaxation funnel.*
+*Phase 2 child section invoked by `call("Gate")`: evaluates the raw candidate pool in a fresh VM by running a bucket-blind quality tournament first (selecting the top **5** diagnostics purely on test sharpness, observability, GFT delta, and stakes) and then placing every winner deterministically via the 9-step two-tier cluster relaxation funnel.*
 
 ---
 
@@ -802,7 +802,7 @@ candidates_json = store.read("tf-candidates.json")
 Existing Baked-In Great Founder Theory Battery:
 {{ gft_index }}
 
-Diagnostic Clusters (9-step two-tier relaxation funnel - zero unclustered):
+Diagnostic Clusters (9-step two-tier relaxation funnel):
 {{ clusters_guide }}
 
 Two-Step Gate Protocol (Separate Quality Ranking from Bucket Placement):
@@ -810,20 +810,20 @@ Two-Step Gate Protocol (Separate Quality Ranking from Bucket Placement):
 **Step A - Bucket-Blind Quality Tournament (Select ONLY the Top 1 to 5 Winners):**
 First ignore cluster buckets completely and evaluate all candidates head-to-head on diagnostic quality:
 1. **Unambiguous Binary Testability:** Both `confirm_if` and `falsify_if` must name concrete, publicly observable single-entity evidence (filings, Form 990/10-K, OIG/GAO audits, bylaws/charters, pricing/fee schedules, court dockets, repository/node/conformance counts) sharp enough that two analysts reach the same answer. Drop macro-economy time series, redacted tax schedules, internal factory microdata, unobservable psychology, or vague design philosophies.
-2. **True GFT Delta:** Drop any candidate whose mechanism merely renames an existing GFT test (`#1..#45`, especially `#4/#6/#8/#15/#18/#19/#21/#22/#23/#26/#28/#30/#33/#37/#43`).
+2. **True GFT Delta:** Drop any candidate whose mechanism merely renames an existing GFT test (**#1 to #45**, especially **#4, #6, #8, #15, #18, #19, #21, #22, #23, #26, #28, #30, #33, #37, #43**).
 3. **Intra-Pool Non-Overlap & Atomic Engine:** Compare overlapping candidates head-to-head and keep only the single sharpest formulation per causal engine (folding any useful secondary KPI into the winner's `how` field, and splitting or sharpening any accidental "A and B" compound).
 4. **Materiality & Pairwise Strength Ranking:** Rank surviving candidates by **core-activity materiality** (prioritizing mechanisms governing the entity's primary revenue, authority, or output engine over minor <5% ancillary subsidiaries) + sharpness of their binary test (preferring a blend of sector mechanics and academic theory when tied), and keep **at most 5 winners**. **Never drop a strong, unambiguous test just because it does not sit neatly in primary clusters 1-6.**
 
 **Step B - Deterministic 9-Step Funnel Placement (Assign Every Winner a Bucket):**
-For each of your `<= 5` winning diagnostics, walk items 1 through 9 of `Diagnostic Clusters` in strict order and stop at the **first** item whose **Test** answers YES (items 1-6 test primary cluster boundaries; items 7-9 widen `External Exposure`, `Market Structure`, and `Institutional Form` so strong technical-artifact, compatibility, or charter diagnostics always land deterministically in the right home).
+For each of your **5** (or fewer) winning diagnostics, walk items 1 through 9 of **Diagnostic Clusters** in strict order and stop at the **first** item whose **Test** answers YES (items 1-6 test primary cluster boundaries; items 7-9 widen **External Exposure**, **Market Structure**, and **Institutional Form** so strong technical-artifact, compatibility, or charter diagnostics always land deterministically in the right home).
 
 Subject: {{ var.entity }} ({{ var.identity.entity_type }} - {{ var.identity.domain }})
-Market Structure: `{{ var.market_structure }}` | Operating Mechanism: `{{ var.operating_mechanism }}`
+Market Structure: {{ var.market_structure }} | Operating Mechanism: {{ var.operating_mechanism }}
 
 Candidate Pool:
 {{ candidates_json }}
 
-Call `admit_diagnostic(...)` once for each winning diagnostic (up to 5 total, ranked strongest first), then call `finish`. Pass `gap = ""` if a test has no distinct blind spot.
+Call `admit_diagnostic` once for each winning diagnostic (up to **5** total, ranked strongest first), then call `finish`. Pass `""` for `gap` if a test has no distinct blind spot.
 
 ```lua
 -- Admit up to 5 gated winners placed into the 6 canonical clusters.
@@ -869,7 +869,7 @@ return store.read("evidence.md")
 
 ## Lib
 
-*Shared Lua helpers loaded via `require("/Lib")` (placed after `## Output`'s `return` so the top-level walk never executes it).*
+*Shared Lua helpers loaded via `require("/Lib")` (placed after **Output** returns so the top-level walk never executes it).*
 
 ---
 
@@ -1126,7 +1126,7 @@ return { clusters = clusters, diagnostics = diagnostics }
 
 ### The Six Clusters
 
-When assigning a winning dynamic diagnostic to a cluster, evaluate items 1 through 9 in strict order and stop at the **first** item whose **Test** answers YES (items 1-6 test primary cluster boundaries; items 7-9 widen three clusters so strong technical-artifact, compatibility, or charter diagnostics always receive a deterministic home with zero `unclustered` items).
+When assigning a winning dynamic diagnostic to a cluster, evaluate items 1 through 9 in strict order and stop at the **first** item whose **Test** answers YES (items 1-6 test primary cluster boundaries; items 7-9 widen three clusters so strong technical-artifact, compatibility, or charter diagnostics always receive a deterministic home).
 
 1. **External Exposure** - What could disrupt the subject from outside? **Test:** Does this test primarily examine forces outside the subject's direct control (states, sanctions, export controls, armed conflict, political constituency, upstream supply nodes, discretionary third-party gatekeepers/platforms, or external reputational contagion)?
 2. **Market Structure** - What does the competitive structure produce? **Test:** Does this test primarily examine competition, pricing, bundling, switching costs, network effects, two-sided markets, scale economics, vertical integration, auctions/bidding, capacity rationing, or technology disruption?
