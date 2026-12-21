@@ -1438,7 +1438,7 @@ return out
 
 ### Kill Tests
 
-Evaluate the items below in order from top to bottom. If an item answers YES, withdraw the finding immediately (except `thin_evidence`, which withdraws only when genuine evidence is absent and otherwise downgrades confidence to low).
+Evaluate the items below in order from top to bottom. If an item answers YES, withdraw the finding immediately (except `thin_evidence`, which withdraws only when genuine evidence is absent and otherwise downgrades confidence to `low`).
 
 1. `healthy_or_routine` - Healthy maintenance or routine compliance. **Test:** Does the candidate finding primarily describe healthy, self-renewing institutional maintenance or routine regulatory authorization/registration rather than a material vulnerability, binding structural constraint, or competitive moat/asymmetry?
 2. `domain_mismatch` - Generic principle misapplied to the wrong domain. **Test:** Does this finding apply a commercial or institutional assumption that does not hold in this subject's specific sector, statutory mandate, or non-market structure?
@@ -1447,7 +1447,7 @@ Evaluate the items below in order from top to bottom. If an item answers YES, wi
 5. `cited_mismatch` - Cited bullets do not prove the claim. **Test:** Do the cited Evidence Packet bullets fail to actually demonstrate the specific structural finding or mechanism stated in the candidate finding?
 6. `generic_base_rate` - Base-rate truism without a subject-specific mechanism. **Test:** Could this finding be written about almost any organization in the base rate without naming a specific structural mechanism or vulnerability evidenced in this subject?
 7. `historical_counterexample` - Unanswered fifty-year counter-example. **Test:** If this finding predicts decay or failure from a structural weakness, has a well-documented institution with that exact property endured for fifty-plus years without the finding explaining why this subject is more vulnerable?
-8. `thin_evidence` - Fragile single-point inference. **Test:** Does the finding rest purely on inference from absence (withdraw), or on a single fragile secondary data point that one additional fact could overturn (downgrade to low confidence via `keep_finding` with `downgraded` set to `true`)?
+8. `thin_evidence` - Fragile single-point inference. **Test:** Does the finding rest purely on inference from absence (withdraw), or on a single fragile secondary data point that one additional fact could overturn (downgrade to `low` confidence via `keep_finding` with `downgraded` set to `true`)?
 
 ### Confidence Tiers
 
@@ -2546,14 +2546,14 @@ return models.loop(models.get("strong"))
 
 ### Actor Kill Tests
 
-Evaluate the items below in order from top to bottom. If an item answers YES, withdraw the candidate immediately (except `thin_evidence`, which withdraws when evidence is absent and otherwise downgrades confidence to low).
+Evaluate the items below in order from top to bottom. If an item answers YES, withdraw the candidate immediately (except `thin_evidence`, which withdraws when evidence is absent and otherwise downgrades confidence to `low`).
 
 1. `no_means` - No verified channel to affect the subject. **Test:** Do the **Means & Opportunity Search Results** fail to prove that this actor actively holds or exercises a concrete channel (lobbying, rulemaking, litigation, statutory/standards control, voting/veto authority, major contract leverage, or gatekeeping) capable of materially affecting the subject or the rules governing this dynamic? (Small workaround vendors or advisory blogs with no leverage over the subject answer YES and are killed here.)
 2. `already_covered` - Actor already captured in existing findings. **Test:** Is this specific actor (or group of upstream suppliers/competitors) already covered in **Existing Surviving Findings** under another diagnostic role?
 3. `generic_domain_incentive` - Generic sector participant without a subject-specific link. **Test:** Would this exact actor category (such as generic external counsel, routine auditors, or standard cloud vendors) appear around almost any organization in this domain without a concrete link to this subject?
 4. `already_handled` - Channel neutralized by documented practice. **Test:** Do facts in the Evidence Packet show that the subject has already neutralized or bypassed this actor's channel?
 5. `cited_mismatch` - Supporting facts do not match the claim. **Test:** Do the cited facts fail to show both a concrete motive and an active channel affecting the subject?
-6. `thin_evidence` - Fragile single-point inference. **Test:** Does the claim rest purely on speculation from absence (withdraw), or on a single fragile secondary mention that one additional fact could overturn (downgrade to low confidence via `keep_actor` with `downgraded` set to `true`)?
+6. `thin_evidence` - Fragile single-point inference. **Test:** Does the claim rest purely on speculation from absence (withdraw), or on a single fragile secondary mention that one additional fact could overturn (downgrade to `low` confidence via `keep_actor` with `downgraded` set to `true`)?
 
 ## Synthesis
 
