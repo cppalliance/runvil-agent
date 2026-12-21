@@ -23,7 +23,7 @@ use runvil::{
 };
 use runvil_client::{Gateway, GatewayClient, GatewayEndpoint, SecretString};
 use runvil_journal::{
-    BreakpointHit, ForkPoint, Journal, Launch, RecordObserver, Session, StopCondition,
+    BreakpointHit, ForkPoint, Journal, Launch, RecordObserver, Session, StopCondition, TokenTotals,
 };
 use serde_json::Value;
 
@@ -62,7 +62,7 @@ pub struct RunConfig {
     pub replay: Option<ReplaySource>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum RunOutcome {
     CheckPassed {
         prompt_name: String,
@@ -73,6 +73,7 @@ pub enum RunOutcome {
     Completed {
         output: Option<String>,
         run_id: Option<RunId>,
+        usage: Option<TokenTotals>,
         dumped_dir: Option<PathBuf>,
         dumped_files: usize,
         warnings: Vec<String>,
@@ -695,6 +696,15 @@ async fn execute_with_host(
         (None, 0)
     };
 
+    let usage = match (ctx.journal_handle.as_ref(), recorded_run_id) {
+        (Some(journal), Some(run_id)) => journal
+            .usage_report(run_id, None, None)
+            .await
+            .ok()
+            .map(|report| report.totals),
+        _ => None,
+    };
+
     if let Some(output_path) = &ctx.config.common.output {
         if let Err(diagnostic) = write_output_atomic(output_path, &output) {
             return fail(diagnostic, ctx.redactor);
@@ -703,6 +713,7 @@ async fn execute_with_host(
             Ok(RunOutcome::Completed {
                 output: None,
                 run_id: recorded_run_id,
+                usage,
                 dumped_dir,
                 dumped_files,
                 warnings: ctx.warnings,
@@ -715,6 +726,7 @@ async fn execute_with_host(
         Ok(RunOutcome::Completed {
             output: Some(output),
             run_id: recorded_run_id,
+            usage,
             dumped_dir,
             dumped_files,
             warnings: ctx.warnings,
@@ -1573,6 +1585,7 @@ mod tests {
             RunOutcome::Completed {
                 output: Some(String::from("Target: Alphabet Inc.")),
                 run_id: None,
+                usage: None,
                 dumped_dir: None,
                 dumped_files: 0,
                 warnings: Vec::new(),
@@ -1663,6 +1676,7 @@ mod tests {
             RunOutcome::Completed {
                 output: None,
                 run_id: None,
+                usage: None,
                 dumped_dir: None,
                 dumped_files: 0,
                 warnings: Vec::new(),

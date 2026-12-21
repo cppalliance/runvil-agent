@@ -1239,6 +1239,273 @@ fn shipped_briefer_prompt_passes_static_check() {
     assert_eq!(out.status.code(), Some(0), "{stderr}");
 }
 
+#[test]
+fn inspect_usage_top_diff_effects_metrics_and_recorded_footer_end_to_end() {
+    let dir = temp_dir("inspect-usage-diff");
+    let journal = dir.join("usage.db");
+    let prompt = dir.join("fan_eval.md");
+
+    let prompt_v1 = "\
+---
+name: fan_eval
+description: Fanout plus synthesis with deterministic token usage
+runvil: 0
+uses: [urls]
+---
+
+## Gather
+
+```lua
+local _ = urls.canonical('https://example.com/path')
+local res = tasks.fanout('../Worker', {
+  'usage:2000:500:300:100:arm-a',
+  'usage:5000:1000:900:600:arm-b',
+  'usage:3000:2500:200:50:arm-c',
+})
+local parts = {}
+for i, r in ipairs(res) do
+  parts[i] = r.text
+end
+var.gathered = table.concat(parts, '|')
+```
+
+## Synthesis
+
+```lua
+return models.infer('usage:8000:0:1600:1000:synth-v1')
+```
+
+## Worker
+
+```lua
+return models.infer(item)
+```
+";
+    fs::write(&prompt, prompt_v1).unwrap();
+
+    let server = MockGateway::start();
+
+    // Run 1: 3 Worker arms + 1 Synthesis = 4 calls.
+    // Prompt: 2000 + 5000 + 3000 + 8000 = 18,000
+    // Cached: 500 + 1000 + 2500 + 0 = 4,000 (22.2%)
+    // Uncached: 1500 + 4000 + 500 + 8000 = 14,000
+    // Out: 300 + 900 + 200 + 1600 = 3,000
+    // Reasoning: 100 + 600 + 50 + 1000 = 1,750
+    let run1 = bin()
+        .arg(&prompt)
+        .arg("--gateway-url")
+        .arg(server.base_url())
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .env_remove("RUNVIL_GATEWAY_API_KEY")
+        .output()
+        .unwrap();
+    let stderr1 = String::from_utf8(run1.stderr).unwrap();
+    assert_eq!(run1.status.code(), Some(0), "{stderr1}");
+    assert!(
+        stderr1.contains(
+            "recorded: run 1 (4 calls, 14,000 uncached + 4,000 cached in [22.2%], 3,000 out [1,750 reasoning],"
+        ),
+        "{stderr1}"
+    );
+
+    // Default `inspect 1` shows usage header + usage table + sections + files.
+    let default_inspect = bin()
+        .arg("inspect")
+        .arg("1")
+        .arg("--journal")
+        .arg(&journal)
+        .output()
+        .unwrap();
+    assert_eq!(default_inspect.status.code(), Some(0));
+    let def_text = String::from_utf8(default_inspect.stdout).unwrap();
+    assert!(def_text.contains("usage: 4 calls"), "{def_text}");
+    assert!(def_text.contains("SECTION"), "{def_text}");
+    assert!(def_text.contains("Worker"), "{def_text}");
+    assert!(def_text.contains("Synthesis"), "{def_text}");
+    assert!(def_text.contains("TOTAL"), "{def_text}");
+    assert!(def_text.contains("sections:"), "{def_text}");
+
+    // Focused `inspect 1 --usage --top 2` omits `sections:` / `files:` and ranks top 2 calls:
+    // #1: Synthesis (8000 + 1600 = 9600), #2: arm-b (4000 + 900 = 4900).
+    let usage_top = bin()
+        .arg("inspect")
+        .arg("1")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--usage")
+        .arg("--top")
+        .arg("2")
+        .output()
+        .unwrap();
+    assert_eq!(usage_top.status.code(), Some(0));
+    let top_text = String::from_utf8(usage_top.stdout).unwrap();
+    assert!(
+        top_text.contains("top calls (top 2 of 4 by uncached_in + out):"),
+        "{top_text}"
+    );
+    assert!(!top_text.contains("\nsections:"), "{top_text}");
+    let (_, top_block) = top_text
+        .split_once("top calls (top 2 of 4 by uncached_in + out):")
+        .expect("top calls header present");
+    let synth_pos = top_block.find("Synthesis").expect("Synthesis in top block");
+    let worker_pos = top_block.find("0.1").expect("arm 0.1 in top block");
+    assert!(synth_pos < worker_pos, "{top_text}");
+
+    // `inspect 1 --effects --json` and text both include stored `metrics` (`usage` and `client`).
+    let effects_json_out = bin()
+        .arg("inspect")
+        .arg("1")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--effects")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(effects_json_out.status.code(), Some(0));
+    let eff_doc =
+        serde_json::from_str::<Value>(&String::from_utf8(effects_json_out.stdout).unwrap())
+            .unwrap();
+    let chat_answers = eff_doc["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == json!("answer") && e["payload"].get("Chat").is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(chat_answers.len(), 4);
+    for ans in &chat_answers {
+        assert!(ans["metrics"]["usage"]["prompt_tokens"].as_u64().unwrap() > 0);
+        assert!(ans["metrics"]["client"]["e2e_ms"].is_f64());
+    }
+
+    let effects_text_out = bin()
+        .arg("inspect")
+        .arg("1")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--effects")
+        .output()
+        .unwrap();
+    let eff_text = String::from_utf8(effects_text_out.stdout).unwrap();
+    assert!(eff_text.contains("uncached_in=8,000"), "{eff_text}");
+    assert!(eff_text.contains("reasoning=1,000"), "{eff_text}");
+
+    // Edit Synthesis to cut uncached prompt tokens and add cached hit, then replay after Gather!
+    let prompt_v2 = prompt_v1.replace(
+        "usage:8000:0:1600:1000:synth-v1",
+        "usage:6000:5000:600:250:synth-v2",
+    );
+    fs::write(&prompt, prompt_v2).unwrap();
+    server.reset_chat_count();
+
+    let run2 = bin()
+        .arg("replay")
+        .arg("1")
+        .arg("--until-after")
+        .arg("Gather")
+        .arg("--gateway-url")
+        .arg(server.base_url())
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .env_remove("RUNVIL_GATEWAY_API_KEY")
+        .output()
+        .unwrap();
+    let stderr2 = String::from_utf8(run2.stderr).unwrap();
+    assert_eq!(run2.status.code(), Some(0), "{stderr2}");
+    assert_eq!(server.chat_count(), 1);
+    // Run 2 totals:
+    // Uncached: 1500 + 4000 + 500 + 1000 = 7,000 (delta vs Run 1: -7,000 (-50.0%))
+    // Cached: 500 + 1000 + 2500 + 5000 = 9,000 (delta vs Run 1: +5,000 (+125.0%))
+    // Out: 300 + 900 + 200 + 600 = 2,000 (delta vs Run 1: -1,000 (-33.3%))
+    // Reasoning: 100 + 600 + 50 + 250 = 1,000 (delta vs Run 1: -750 (-42.9%))
+    assert!(
+        stderr2.contains(
+            "recorded: run 2 (4 calls, 7,000 uncached + 9,000 cached in [56.2%], 2,000 out [1,000 reasoning],"
+        ),
+        "{stderr2}"
+    );
+
+    // `inspect 2 --usage --diff 1` text mode
+    let diff_text_out = bin()
+        .arg("inspect")
+        .arg("2")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--usage")
+        .arg("--diff")
+        .arg("1")
+        .output()
+        .unwrap();
+    assert_eq!(diff_text_out.status.code(), Some(0));
+    let diff_text = String::from_utf8(diff_text_out.stdout).unwrap();
+    assert!(diff_text.contains("3 replayed, 1 live"), "{diff_text}");
+    assert!(diff_text.contains("diff vs run 1:"), "{diff_text}");
+    assert!(diff_text.contains("-7,000 (-50.0%)"), "{diff_text}");
+    assert!(diff_text.contains("+5,000 (+125.0%)"), "{diff_text}");
+    assert!(diff_text.contains("-1,000 (-33.3%)"), "{diff_text}");
+
+    // `inspect 2 --usage --top 2 --diff 1 --json` structured JSON mode
+    let diff_json_out = bin()
+        .arg("inspect")
+        .arg("2")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--usage")
+        .arg("--top")
+        .arg("2")
+        .arg("--diff")
+        .arg("1")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(diff_json_out.status.code(), Some(0));
+    let jdoc =
+        serde_json::from_str::<Value>(&String::from_utf8(diff_json_out.stdout).unwrap()).unwrap();
+    assert_eq!(jdoc["usage"]["replayed_calls"], json!(3));
+    assert_eq!(jdoc["usage"]["live_calls"], json!(1));
+    assert_eq!(
+        jdoc["usage"]["totals"]["uncached_prompt_tokens"],
+        json!(7000)
+    );
+    assert_eq!(jdoc["usage"]["totals"]["cached_tokens"], json!(9000));
+    assert_eq!(jdoc["usage"]["calls"].as_array().unwrap().len(), 4);
+    assert_eq!(jdoc["usage"]["top_calls"].as_array().unwrap().len(), 2);
+    assert_eq!(jdoc["diff"]["base_run_id"], json!(1));
+    assert_eq!(
+        jdoc["diff"]["totals"]["uncached_prompt_tokens_delta"],
+        json!(-7000)
+    );
+    assert_eq!(jdoc["diff"]["totals"]["cached_tokens_delta"], json!(5000));
+    assert_eq!(
+        jdoc["diff"]["totals"]["completion_tokens_delta"],
+        json!(-1000)
+    );
+
+    // Invalid `--top 0` exits with code 2 and `cli.usage`.
+    let bad_top = bin()
+        .arg("inspect")
+        .arg("1")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--top")
+        .arg("0")
+        .arg("--error-format")
+        .arg("json")
+        .output()
+        .unwrap();
+    assert_eq!(bad_top.status.code(), Some(2));
+    let bad_diag =
+        serde_json::from_str::<Value>(&String::from_utf8(bad_top.stderr).unwrap()).unwrap();
+    assert_eq!(bad_diag["code"], json!("cli.usage"));
+
+    server.stop();
+    fs::remove_dir_all(dir).unwrap();
+}
+
 struct MockBraveServer {
     addr: std::net::SocketAddr,
     last: Arc<Mutex<(String, String)>>,
@@ -1532,16 +1799,53 @@ fn handle_mock_http(mut stream: TcpStream, chats: &AtomicUsize, searches: &Atomi
             return;
         }
 
-        let reply = if last_role == "tool" {
+        let (reply, usage_val) = if last_role == "tool" {
             let tool_json = serde_json::from_str::<Value>(last_text).unwrap_or(Value::Null);
             let hit = &tool_json["results"][0];
-            format!(
+            let text = format!(
                 "summary:{}:{}",
                 hit["url"].as_str().unwrap_or(""),
                 hit["title"].as_str().unwrap_or("")
+            );
+            (
+                text,
+                json!({
+                    "prompt_tokens": 120,
+                    "completion_tokens": 30,
+                    "total_tokens": 150
+                }),
             )
+        } else if let Some(rest) = last_text.strip_prefix("usage:") {
+            let parts = rest.splitn(5, ':').collect::<Vec<_>>();
+            if parts.len() == 5 {
+                let prompt_tok = parts[0].parse::<u32>().unwrap_or(100);
+                let cached_tok = parts[1].parse::<u32>().unwrap_or(0);
+                let comp_tok = parts[2].parse::<u32>().unwrap_or(20);
+                let reas_tok = parts[3].parse::<u32>().unwrap_or(0);
+                let tag = parts[4];
+                let mut u = json!({
+                    "prompt_tokens": prompt_tok,
+                    "completion_tokens": comp_tok,
+                    "total_tokens": prompt_tok + comp_tok,
+                });
+                if cached_tok > 0 {
+                    u["prompt_tokens_details"] = json!({ "cached_tokens": cached_tok });
+                }
+                if reas_tok > 0 {
+                    u["completion_tokens_details"] = json!({ "reasoning_tokens": reas_tok });
+                }
+                (format!("llm-{call_num}:{tag}"), u)
+            } else {
+                (
+                    format!("llm-{call_num}:{last_text}"),
+                    json!({ "prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120 }),
+                )
+            }
         } else {
-            format!("llm-{call_num}:{last_text}")
+            (
+                format!("llm-{call_num}:{last_text}"),
+                json!({ "prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120 }),
+            )
         };
         let chunk1 = json!({
             "model": "mock-model",
@@ -1549,7 +1853,8 @@ fn handle_mock_http(mut stream: TcpStream, chats: &AtomicUsize, searches: &Atomi
         });
         let chunk2 = json!({
             "model": "mock-model",
-            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+            "usage": usage_val
         });
         let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n");
         let resp = format!(

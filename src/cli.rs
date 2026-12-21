@@ -80,6 +80,9 @@ pub struct RunsArgs {
 pub struct InspectArgs {
     pub run_id: i64,
     pub journal: Option<PathBuf>,
+    pub usage: bool,
+    pub top: Option<usize>,
+    pub diff: Option<i64>,
     pub events: bool,
     pub effects: bool,
     pub store: bool,
@@ -245,6 +248,9 @@ where
         RawCommand::Inspect(args) => Ok(ParseOutcome::Inspect(InspectArgs {
             run_id: args.run_id,
             journal: args.journal,
+            usage: args.usage,
+            top: args.top,
+            diff: args.diff,
             events: args.events,
             effects: args.effects,
             store: args.store,
@@ -281,7 +287,9 @@ enum RawCommand {
     Continue(Box<RawReplayArgs>),
     #[command(about = "List runs recorded in the SQLite journal")]
     Runs(RawRunsArgs),
-    #[command(about = "Inspect metadata, timeline, events, effects, and stores of a recorded run")]
+    #[command(
+        about = "Inspect metadata, timeline, usage, events, effects, and stores of a recorded run"
+    )]
     Inspect(RawInspectArgs),
 }
 
@@ -411,6 +419,26 @@ struct RawInspectArgs {
         help = "SQLite journal path (overrides RUNVIL_JOURNAL; default `.runvil/journal.db`)"
     )]
     journal: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Show per-section token, cache hit, reasoning, tool, and latency table"
+    )]
+    usage: bool,
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = parse_positive_usize,
+        help = "Rank top N individual model calls by uncached input + output tokens"
+    )]
+    top: Option<usize>,
+    #[arg(
+        long,
+        value_name = "BASE_RUN_ID",
+        allow_negative_numbers = true,
+        value_parser = parse_run_id,
+        help = "Compare token and latency deltas against BASE_RUN_ID in the same journal"
+    )]
+    diff: Option<i64>,
     #[arg(long, help = "Include all recorded Event entries")]
     events: bool,
     #[arg(long, help = "Include all recorded Effect and Answer entries")]
@@ -1314,9 +1342,13 @@ mod tests {
 
         let inspect = parse([
             "inspect",
-            "1",
+            "2",
             "--journal",
             "j.db",
+            "--usage",
+            "--top",
+            "5",
+            "--diff=1",
             "--events",
             "--effects",
             "--store",
@@ -1330,8 +1362,11 @@ mod tests {
         assert_eq!(
             inspect,
             ParseOutcome::Inspect(InspectArgs {
-                run_id: 1,
+                run_id: 2,
                 journal: Some(PathBuf::from("j.db")),
+                usage: true,
+                top: Some(5),
+                diff: Some(1),
                 events: true,
                 effects: true,
                 store: true,
@@ -1343,5 +1378,22 @@ mod tests {
                 error_format: ErrorFormat::Text,
             })
         );
+
+        let zero_top = parse(["inspect", "1", "--top", "0", "--error-format=json"]).unwrap_err();
+        assert!(zero_top.message.contains("must be at least 1"));
+        assert_eq!(zero_top.error_format, ErrorFormat::Json);
+
+        let bad_top = parse(["inspect", "1", "--top", "abc"]).unwrap_err();
+        assert!(bad_top.message.contains("must be a positive integer"));
+
+        let zero_diff = parse(["inspect", "2", "--diff", "0"]).unwrap_err();
+        assert!(
+            zero_diff
+                .message
+                .contains("run id must be a positive integer, got 0")
+        );
+
+        let bad_diff = parse(["inspect", "2", "--diff", "xyz"]).unwrap_err();
+        assert!(bad_diff.message.contains("invalid run id: \"xyz\""));
     }
 }

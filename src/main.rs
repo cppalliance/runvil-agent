@@ -195,6 +195,7 @@ fn finish_run(
         Ok(RunOutcome::Completed {
             output,
             run_id,
+            usage,
             dumped_dir,
             dumped_files,
             warnings,
@@ -209,7 +210,10 @@ fn finish_run(
                 }
             }
             if let Some(id) = run_id {
-                eprintln!("recorded: run {}", id.get());
+                eprintln!(
+                    "{}",
+                    inspect::format_recorded_run_line(id.get(), usage.as_ref())
+                );
             }
             if let Some(dir) = dumped_dir {
                 eprintln!("dumped: {dumped_files} files to {}", dir.display());

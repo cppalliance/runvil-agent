@@ -157,15 +157,18 @@ Only one cutoff flag (`--until-before`, `--until-after`, `--until-record`) may b
 | Command / Flag | Meaning |
 |---|---|
 | `runs [--journal <PATH>] [--json]` | List all recorded runs with `run_id`, `status` (`running`, `completed`, `paused`, `canceled`, `failed`), `parent_run_id`, `replayed_records`, `record_count`, `paused_at_seq`, `prompt`, and `model`. Never creates a missing journal file. |
-| `inspect <RUN_ID>` | Default view shows run metadata, section timeline (`[start..end]`, `task`, `section`, `rounds`, `tools`, `store_writes`), and store/VFS file index with byte sizes. |
+| `inspect <RUN_ID>` | Default view shows run metadata (including a compact token/latency `usage:` summary when model calls occurred), per-section token/latency table, section timeline (`[start..end]`, `task`, `section`, `rounds`, `tools`, `store_writes`), and store/VFS file index with byte sizes. |
+| `--usage` | Show the focused per-section token, cache hit %, reasoning, tool-call, and latency table plus `TOTAL` row (in `--json` mode, also includes all per-call entries under `usage.calls`). |
+| `--top <N>` | Rank the top `N` individual `Chat` calls by `uncached_prompt_tokens + completion_tokens` (`usage.top_calls` in `--json` mode). |
+| `--diff <BASE_RUN_ID>` | Compare grand-total and per-section token, cache hit, tool-call, and latency deltas against `BASE_RUN_ID` in the same journal (`diff` in `--json` mode). |
 | `--events` | Include all recorded `Event` entries (text shows `seq`, `task`, event kind, `section`, and payload preview; `--json` emits `{seq, task_id, task_seq, kind: "event", effect_id, payload}` with event kind and `section` inside `payload`). |
-| `--effects` | Include all recorded `Effect` and `Answer` entries (model calls, tool calls, VFS ops, timers). |
+| `--effects` | Include all recorded `Effect` and `Answer` entries, including model `metrics` (`usage` and `client` timings) on `Chat` `Answer` records. |
 | `--store` | Include full UTF-8 contents of every reconstructed prompt store file. |
 | `--vfs` | Include full UTF-8 contents of every reconstructed tool VFS file. |
 | `--dump-store <DIR>` | Export materialized store and VFS files at `--at` (or end) to `DIR`. |
-| `--at <SEQ>` | Truncate inspection and store/VFS materialization to records `0..SEQ` (time-travel audit). |
-| `--task <TASK_ID>` | Filter `timeline`, `--events`, and `--effects` to one task ID. |
-| `--json` | Emit one redacted JSON document to stdout. |
+| `--at <SEQ>` | Truncate inspection, usage summary, and store/VFS materialization to records `0..SEQ` (time-travel audit). |
+| `--task <TASK_ID>` | Filter `usage`, `timeline`, `--events`, and `--effects` to one task ID. |
+| `--json` | Emit one redacted JSON document to stdout (including `usage` and optional `diff`). |
 
 ## Environment Variables
 
@@ -205,7 +208,7 @@ With `--error-format json`, stderr emits one JSON object:
 
 ## Notes for Automated Debugging
 
-- **Keep stdout clean:** Final prompt text goes to stdout; `recorded: run <ID>`, `paused: run <ID> ...`, `dumped: <N> files to <DIR>` (on `run`/`replay`/`step`/`continue`; `inspect --dump-store` prints `dumped:` in its stdout report), warnings, and errors go to stderr.
+- **Keep stdout clean:** Final prompt text goes to stdout; `recorded: run <ID> (...)` (with compact call, uncached/cached input, output/reasoning token, and model-time totals when LLM calls occurred), `paused: run <ID> ...`, `dumped: <N> files to <DIR>` (on `run`/`replay`/`step`/`continue`; `inspect --dump-store` prints `dumped:` in its stdout report), warnings, and errors go to stderr.
 - **Replay divergence:** If you edit a section *before* your `--until-*` cutoff, replay stops immediately with `replay diverged at record <N>` naming what the journal held vs. what the prompt produced, and marks the forked child run `failed` in `runs` (keeping the parent run intact) so subsequent `run` or `replay` commands proceed immediately. Move the cutoff earlier (before the edited section) and re-run `replay`.
 - **Journal self-healing & forced-cancel cleanup:** Starting a new `run` checks `unfinished()` first and abandons any leftover `running` row from a prior interrupted invocation (printing a warning on stderr, or returning `journal.in_use` if another live `runvil-agent` session holds `<journal>-lck`). Forced `--timeout`/signal aborts and recorder errors also mark the active run `failed` in SQLite so `journal.db` stays usable across interrupted or diverged runs.
 - **Secrets are redacted everywhere:** Gateway keys, Brave Search keys, provider API keys, `Authorization` headers, `Bearer` tokens, and common API-key prefixes are scrubbed from stderr diagnostics, `--trace`, `runs`, and `inspect` output.
