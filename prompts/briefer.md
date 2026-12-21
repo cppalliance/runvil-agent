@@ -41,7 +41,7 @@ tools.offer(tools.adhoc({
 end))
 
 messages:user(prose)
-models.loop()
+models.loop(models.get("fast"))
 assert(var.entity and #var.entity > 0, "set_intake was not called")
 ```
 
@@ -115,7 +115,7 @@ tools.offer(tools.adhoc({
 end))
 
 messages:user(prose)
-models.loop()
+models.loop(models.get("fast"))
 if var.ambiguous then return var.ambiguous end
 assert(var.identity, "Disambiguate ended without confirming entity")
 ```
@@ -568,7 +568,7 @@ tools.offer(tools.adhoc({
 end))
 
 messages:user(prose)
-models.loop()
+models.loop(models.get("strong"))
 
 var.market_structure = mkt.market_structure
 var.structure_justification = mkt.structure_justification
