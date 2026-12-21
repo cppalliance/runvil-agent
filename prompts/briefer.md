@@ -2689,6 +2689,8 @@ tools.offer(tools.adhoc({
     return "Cap reached (4) for " .. a.horizon .. "."
   end
   list[#list + 1] = lib.clean_line(a.prediction)
+    :gsub("medium_high", "medium-high")
+    :gsub("low_medium", "low-medium")
   return "recorded #" .. #list .. " for " .. a.horizon
 end))
 
