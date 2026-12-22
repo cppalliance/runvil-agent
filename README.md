@@ -78,7 +78,7 @@ sh -c 'script="$(curl -fsSL https://raw.githubusercontent.com/cppalliance/runvil
 </details>
 
 <div align="center">
-<img src="images/ribbon-artifacts.jpg" alt="Runvil Forge Artifacts" width="100%">
+<img src="images/ribbon-artifacts.jpg" alt="Runvil Robotic Blacksmith Forge" width="100%">
 </div>
 
 ## Explore and Docs
