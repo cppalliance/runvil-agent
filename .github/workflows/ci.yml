@@ -58,6 +58,146 @@ jobs:
             exit 1
           fi
 
+  installer-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            ext: tar.gz
+            bin: runvil-agent
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            ext: tar.gz
+            bin: runvil-agent
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            ext: tar.gz
+            bin: runvil-agent
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            ext: tar.gz
+            bin: runvil-agent
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            ext: zip
+            bin: runvil-agent.exe
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            ext: zip
+            bin: runvil-agent.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate action.yml Marketplace metadata
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: python3 .github/scripts/test-distribution.py check-action-metadata
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: installer-smoke-${{ matrix.target }}
+      - name: Build runvil-agent binary
+        env:
+          RUSTFLAGS: ${{ matrix.ext == 'zip' && '-C target-feature=+crt-static' || '' }}
+        run: cargo build --locked -p runvil-agent --bin runvil-agent
+      - name: Verify static CRT imports (Windows)
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $objdump = Get-Command llvm-objdump -ErrorAction SilentlyContinue
+          if (-not $objdump -and (Test-Path -LiteralPath 'C:\Program Files\LLVM\bin\llvm-objdump.exe')) {
+            $objdump = Get-Command 'C:\Program Files\LLVM\bin\llvm-objdump.exe'
+          }
+          if (-not $objdump) { throw 'llvm-objdump not found; cannot verify static CRT linkage' }
+          $imports = (& $objdump.Source -p target/debug/runvil-agent.exe | Select-String 'DLL Name:') -join "`n"
+          if (-not $imports) { throw 'failed to inspect PE imports' }
+          if ($imports -match '(?i)(vcruntime|msvcp|ucrtbase|api-ms-win-crt)') {
+            throw "unexpected dynamic MSVC CRT import:`n$imports"
+          }
+      - name: Run installer smoke tests
+        shell: bash
+        run: |
+          py="$(command -v python3 || command -v python)"
+          "$py" .github/scripts/test-distribution.py smoke \
+            --target "${{ matrix.target }}" \
+            --ext "${{ matrix.ext }}" \
+            --bin "${{ matrix.bin }}" \
+            --fixture-dir "${RUNNER_TEMP}/smoke-fixture"
+      - name: Start local fixture server
+        shell: bash
+        run: |
+          py="$(command -v python3 || command -v python)"
+          "$py" .github/scripts/test-distribution.py start-server \
+            --fixture-dir "${RUNNER_TEMP}/smoke-fixture" \
+            --port-file "${RUNNER_TEMP}/smoke-server.port"
+      - name: Run composite action (pinned)
+        id: setup-pinned
+        uses: ./
+        with:
+          version: v0.0.0-test
+        env:
+          RUNVIL_RELEASES_BASE_URL: ${{ env.SMOKE_RELEASES_URL }}
+      - name: Verify pinned binary on PATH (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          PINNED_BINARY_PATH: ${{ steps.setup-pinned.outputs.binary-path }}
+        run: |
+          set -euo pipefail
+          [ "$(command -v runvil-agent)" = "$PINNED_BINARY_PATH" ]
+          [ "$(runvil-agent --help)" = "pinned-v0.0.0-test" ]
+      - name: Verify pinned binary on PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PINNED_BINARY_PATH: ${{ steps.setup-pinned.outputs.binary-path }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cmd = (Get-Command runvil-agent -CommandType Application | Select-Object -First 1).Source
+          if ($cmd -ine $env:PINNED_BINARY_PATH) { throw "expected $env:PINNED_BINARY_PATH, got $cmd" }
+          if (((runvil-agent --help) -join "`n").Trim() -ne 'pinned-v0.0.0-test') { throw 'wrong pinned output' }
+      - name: Run composite action (latest)
+        id: setup
+        uses: ./
+        env:
+          RUNVIL_RELEASES_BASE_URL: ${{ env.SMOKE_RELEASES_URL }}
+      - name: Verify candidate binary on PATH (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          FIRST_BINARY_PATH: ${{ steps.setup-pinned.outputs.binary-path }}
+          BINARY_PATH: ${{ steps.setup.outputs.binary-path }}
+        run: |
+          set -euo pipefail
+          [ "$FIRST_BINARY_PATH" != "$BINARY_PATH" ]
+          [ "$("$FIRST_BINARY_PATH" --help)" = "pinned-v0.0.0-test" ]
+          [ "$(command -v runvil-agent)" = "$BINARY_PATH" ]
+          runvil-agent prompts/briefer.md --check
+      - name: Verify candidate binary on PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          FIRST_BINARY_PATH: ${{ steps.setup-pinned.outputs.binary-path }}
+          BINARY_PATH: ${{ steps.setup.outputs.binary-path }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:FIRST_BINARY_PATH -eq $env:BINARY_PATH) { throw 'binary paths collided' }
+          if (((& $env:FIRST_BINARY_PATH --help) -join "`n").Trim() -ne 'pinned-v0.0.0-test') { throw 'first binary overwritten' }
+          $cmd = (Get-Command runvil-agent -CommandType Application | Select-Object -First 1).Source
+          if ($cmd -ine $env:BINARY_PATH) { throw "expected $env:BINARY_PATH, got $cmd" }
+          runvil-agent prompts/briefer.md --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Stop local fixture server
+        if: always() && env.SMOKE_RELEASES_URL != ''
+        shell: bash
+        run: |
+          py="$(command -v python3 || command -v python)"
+          "$py" .github/scripts/test-distribution.py stop-server
+
   msrv:
     runs-on: ubuntu-latest
     steps:
@@ -115,7 +255,7 @@ jobs:
 
   ci-green:
     runs-on: ubuntu-latest
-    needs: [fmt, clippy, test, msrv, docs, supply-chain]
+    needs: [fmt, clippy, test, installer-smoke, msrv, docs, supply-chain]
     if: always()
     steps:
       - name: Verify every job succeeded

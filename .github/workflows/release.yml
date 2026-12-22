@@ -3,29 +3,95 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
+      - "v[0-9]*.[0-9]*.[0-9]*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (for example v0.1.0)"
-        required: true
+        description: "Existing release tag with Marketplace-ready action.yml to build and publish (leave empty for a build-only dry run)"
+        required: false
+        default: ""
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      commit: ${{ steps.resolve.outputs.commit }}
+      major: ${{ steps.resolve.outputs.major }}
+      publish: ${{ steps.resolve.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag and commit
+        id: resolve
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ -z "$INPUT_TAG" ]; then
+            tag=""
+            major=""
+            commit="$GITHUB_SHA"
+            publish="false"
+          else
+            tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
+            num='(0|[1-9][0-9]*)'
+            pre_id='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+            tag_re="^v(${num})\.${num}\.${num}(-${pre_id}(\.${pre_id})*)?$"
+            if [[ ! "$tag" =~ $tag_re ]]; then
+              echo "invalid release tag: $tag (expected vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-PRERELEASE without leading zeroes or build metadata)" >&2
+              exit 1
+            fi
+            major="v${BASH_REMATCH[1]}"
+            git fetch --no-tags origin "refs/tags/${tag}"
+            commit="$(git rev-parse "FETCH_HEAD^{commit}")"
+            if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$commit" != "$GITHUB_SHA" ]; then
+              echo "tag ${tag} resolved to ${commit}, expected push SHA ${GITHUB_SHA}" >&2
+              exit 1
+            fi
+            publish="true"
+          fi
+          git show "${commit}:action.yml" | ruby -ryaml -e '
+            data = YAML.safe_load($stdin.read)
+            raise "missing name" unless data.is_a?(Hash) && data["name"].is_a?(String) && !data["name"].strip.empty?
+            desc = data["description"]
+            raise "missing description" unless desc.is_a?(String) && !desc.strip.empty?
+            raise "description exceeds 125 chars (#{desc.length})" if desc.length > 125
+            branding = data["branding"]
+            raise "missing branding" unless branding.is_a?(Hash)
+            raise "missing branding.icon" unless branding["icon"].is_a?(String) && !branding["icon"].strip.empty?
+            colors = %w[white black yellow blue green orange red purple gray-dark]
+            raise "invalid branding.color: #{branding["color"]}" unless colors.include?(branding["color"])
+            raise "expected composite action" unless data.dig("runs", "using") == "composite"
+            bp = data.dig("outputs", "binary-path", "value")
+            raise "missing outputs.binary-path" unless bp.is_a?(String) && !bp.strip.empty?
+          '
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+          echo "major=${major}" >> "$GITHUB_OUTPUT"
+          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
+            container: ubuntu:22.04
             ext: tar.gz
             bin: runvil-agent
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
+            container: ubuntu:22.04
             ext: tar.gz
             bin: runvil-agent
           - target: aarch64-apple-darwin
@@ -33,16 +99,31 @@ jobs:
             ext: tar.gz
             bin: runvil-agent
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
             ext: tar.gz
             bin: runvil-agent
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             ext: zip
             bin: runvil-agent.exe
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            ext: zip
+            bin: runvil-agent.exe
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container || null }}
     steps:
+      - name: Bootstrap Linux container
+        if: matrix.container
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git pkg-config
+
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -53,7 +134,9 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --locked --release --target ${{ matrix.target }}
+        env:
+          RUSTFLAGS: ${{ matrix.ext == 'zip' && '-C target-feature=+crt-static' || '' }}
+        run: cargo build --locked --release -p runvil-agent --bin runvil-agent --target ${{ matrix.target }}
 
       - name: Package archive (Unix)
         if: matrix.ext == 'tar.gz'
@@ -74,16 +157,102 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
           Compress-Archive -Path "dist/${{ matrix.bin }}" -DestinationPath "runvil-agent-${{ matrix.target }}.zip" -Force
 
+      - name: Smoke test packaged archive (Unix)
+        if: matrix.ext == 'tar.gz'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          tar -xzf "runvil-agent-${TARGET}.tar.gz" -C "$tmp"
+          test -x "${tmp}/${BIN}"
+          cat > "${tmp}/smoke.md" <<'EOF'
+          ---
+          name: smoke
+          description: Smoke test prompt
+          runvil: 0
+          ---
+          ## Smoke
+
+          ```lua
+          return "ok"
+          ```
+          EOF
+          "${tmp}/${BIN}" --help >/dev/null
+          "${tmp}/${BIN}" "${tmp}/smoke.md" --check
+          out="$("${tmp}/${BIN}" "${tmp}/smoke.md" --offline)"
+          [ "$out" = "ok" ] || { echo "unexpected offline output: ${out}" >&2; exit 1; }
+
+      - name: Smoke test packaged archive (Windows)
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tmp = Join-Path $env:RUNNER_TEMP "smoke-$env:TARGET"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          try {
+            Expand-Archive -Path "runvil-agent-$env:TARGET.zip" -DestinationPath $tmp -Force
+            $exe = Join-Path $tmp $env:BIN
+            $objdump = Get-Command llvm-objdump -ErrorAction SilentlyContinue
+            if (-not $objdump -and (Test-Path -LiteralPath 'C:\Program Files\LLVM\bin\llvm-objdump.exe')) {
+              $objdump = Get-Command 'C:\Program Files\LLVM\bin\llvm-objdump.exe'
+            }
+            if (-not $objdump) { throw 'llvm-objdump not found; cannot verify static CRT linkage' }
+            $imports = (& $objdump.Source -p $exe | Select-String 'DLL Name:') -join "`n"
+            if (-not $imports) { throw 'failed to inspect PE imports' }
+            if ($imports -match '(?i)(vcruntime|msvcp|ucrtbase|api-ms-win-crt)') {
+              throw "unexpected dynamic MSVC CRT import:`n$imports"
+            }
+            $smoke = Join-Path $tmp "smoke.md"
+            @(
+              '---'
+              'name: smoke'
+              'description: Smoke test prompt'
+              'runvil: 0'
+              '---'
+              '## Smoke'
+              ''
+              '```lua'
+              'return "ok"'
+              '```'
+            ) | Set-Content -Path $smoke -Encoding utf8
+            & $exe --help | Out-Null
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $exe $smoke --check
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $out = (& $exe $smoke --offline) -join "`n"
+            if ($out.Trim() -ne 'ok') { throw "unexpected offline output: $out" }
+          } finally {
+            Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
       - uses: actions/upload-artifact@v4
         with:
           name: asset-${{ matrix.target }}
           path: runvil-agent-${{ matrix.target }}.${{ matrix.ext }}
+          if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [prepare, build]
+    if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 0
 
       - uses: actions/download-artifact@v4
         with:
@@ -91,27 +260,170 @@ jobs:
           merge-multiple: true
 
       - name: Copy installer scripts and compute SHA256SUMS
+        env:
+          COMMIT: ${{ needs.prepare.outputs.commit }}
         shell: bash
         run: |
           set -euo pipefail
           cp install.sh install.ps1 release-assets/
+          printf '%s\n' "$COMMIT" > release-assets/BUILD_COMMIT
+          expected_assets=(
+            runvil-agent-x86_64-unknown-linux-gnu.tar.gz
+            runvil-agent-aarch64-unknown-linux-gnu.tar.gz
+            runvil-agent-aarch64-apple-darwin.tar.gz
+            runvil-agent-x86_64-apple-darwin.tar.gz
+            runvil-agent-x86_64-pc-windows-msvc.zip
+            runvil-agent-aarch64-pc-windows-msvc.zip
+            install.sh
+            install.ps1
+            BUILD_COMMIT
+          )
+          for f in "${expected_assets[@]}"; do
+            if [ ! -s "release-assets/${f}" ]; then
+              echo "missing or empty release asset: ${f}" >&2
+              exit 1
+            fi
+          done
           (
             cd release-assets
-            sha256sum runvil-agent-* install.sh install.ps1 | sort -k2 > SHA256SUMS
+            sha256sum "${expected_assets[@]}" | sort -k2 > SHA256SUMS
           )
           cat release-assets/SHA256SUMS
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          MAJOR: ${{ needs.prepare.outputs.major }}
         shell: bash
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
+          verify_tag_commit() {
+            git fetch --no-tags origin "refs/tags/${TAG}"
+            current_commit="$(git rev-parse "FETCH_HEAD^{commit}")"
+            if [ "$current_commit" != "$COMMIT" ]; then
+              echo "tag ${TAG} moved from ${COMMIT} to ${current_commit}; aborting publication" >&2
+              exit 1
+            fi
+          }
+          verify_tag_commit
+          is_prerelease="false"
+          prerelease_args=()
+          if [[ "$TAG" == *-* ]]; then
+            is_prerelease="true"
+            prerelease_args+=(--prerelease)
+          fi
+          stable_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          major_stable_re="^${MAJOR}\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+          all_published_tags="$(gh api --paginate "repos/${REPO}/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')"
+          published_stable="$(printf '%s\n' "$all_published_tags" | { grep -E "$stable_re" || true; })"
+          latest_flag="--latest=false"
+          if [ "$is_prerelease" = "false" ]; then
+            highest_all="$(printf '%s\n%s\n' "$published_stable" "$TAG" | grep -E "$stable_re" | sort -V | tail -n 1)"
+            if [ "$highest_all" = "$TAG" ]; then
+              latest_flag="--latest=true"
+            fi
+          fi
+          expected_published_assets=(
+            runvil-agent-x86_64-unknown-linux-gnu.tar.gz
+            runvil-agent-aarch64-unknown-linux-gnu.tar.gz
+            runvil-agent-aarch64-apple-darwin.tar.gz
+            runvil-agent-x86_64-apple-darwin.tar.gz
+            runvil-agent-x86_64-pc-windows-msvc.zip
+            runvil-agent-aarch64-pc-windows-msvc.zip
+            install.sh
+            install.ps1
+            BUILD_COMMIT
+            SHA256SUMS
+          )
+          already_published="false"
+          if release_meta="$(gh release view "$TAG" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"' 2>/dev/null)"; then
+            read -r is_draft existing_prerelease <<< "$release_meta"
+            if [ "$is_draft" = "true" ]; then
+              draft_assets="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+              if [ -n "$draft_assets" ]; then
+                while IFS= read -r existing; do
+                  [ -n "$existing" ] || continue
+                  if ! printf '%s\n' "${expected_published_assets[@]}" | grep -Fxq "$existing"; then
+                    echo "draft release ${TAG} contains unexpected asset: ${existing}; remove it manually before publishing" >&2
+                    exit 1
+                  fi
+                done <<< "$draft_assets"
+              fi
+              gh release upload "$TAG" release-assets/* --clobber
+              final_draft_assets="$(gh release view "$TAG" --json assets --jq '.assets[].name' | sort)"
+              expected_sorted="$(printf '%s\n' "${expected_published_assets[@]}" | sort)"
+              [ "$final_draft_assets" = "$expected_sorted" ] || { echo "draft release ${TAG} asset set mismatch" >&2; exit 1; }
+              verify_tag_commit
+              gh release edit "$TAG" --draft=false --prerelease="$is_prerelease" "$latest_flag"
+            else
+              already_published="true"
+              if [ "$existing_prerelease" != "$is_prerelease" ]; then
+                echo "published release ${TAG} has isPrerelease=${existing_prerelease}, expected ${is_prerelease}; refusing to update ${MAJOR}" >&2
+                exit 1
+              fi
+              existing_assets="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+              for f in "${expected_published_assets[@]}"; do
+                if ! printf '%s\n' "$existing_assets" | grep -Fxq "$f"; then
+                  echo "published release ${TAG} is missing required asset: ${f}" >&2
+                  exit 1
+                fi
+              done
+              verify_dir="$(mktemp -d)"
+              trap 'rm -rf "$verify_dir"' EXIT
+              gh release download "$TAG" --dir "$verify_dir"
+              (
+                cd "$verify_dir"
+                for f in "${expected_published_assets[@]}"; do
+                  [ -s "$f" ] || { echo "published asset ${f} is missing or empty" >&2; exit 1; }
+                done
+                for f in runvil-agent-*.tar.gz; do
+                  tar -tzf "$f" >/dev/null
+                done
+                for f in runvil-agent-*.zip; do
+                  unzip -tq "$f" >/dev/null
+                done
+                expected_sum_files="$(printf '%s\n' "${expected_published_assets[@]}" | grep -vx 'SHA256SUMS' | sort)"
+                actual_sum_files="$(awk '{ sub(/\r$/, ""); name = $2; sub(/^\*/, "", name); print name }' SHA256SUMS | sort)"
+                [ "$actual_sum_files" = "$expected_sum_files" ] || { echo "published SHA256SUMS filename set mismatch" >&2; exit 1; }
+                sha256sum -c SHA256SUMS
+              )
+              published_commit="$(tr -d '[:space:]' < "${verify_dir}/BUILD_COMMIT")"
+              if [ "$published_commit" != "$COMMIT" ]; then
+                echo "published release ${TAG} was built from ${published_commit}, not ${COMMIT}; refusing to update ${MAJOR}" >&2
+                exit 1
+              fi
+            fi
           else
             gh release create "$TAG" release-assets/* \
+              --draft \
+              --verify-tag \
               --title "runvil-agent $TAG" \
-              --generate-notes
+              --generate-notes \
+              "${prerelease_args[@]}"
+            verify_tag_commit
+            gh release edit "$TAG" --draft=false --prerelease="$is_prerelease" "$latest_flag"
           fi
+          if [ "$is_prerelease" = "false" ]; then
+            highest="$(printf '%s\n%s\n' "$published_stable" "$TAG" | { grep -E "$major_stable_re" || true; } | sort -V | tail -n 1)"
+            if [ "$highest" = "$TAG" ]; then
+              remote_major=""
+              if git fetch --no-tags --force origin "refs/tags/${MAJOR}:refs/tags/${MAJOR}" 2>/dev/null; then
+                remote_major="$(git rev-parse "${MAJOR}^{commit}")"
+              fi
+              if [ "$remote_major" != "$COMMIT" ]; then
+                verify_tag_commit
+                git tag -f "$MAJOR" "$COMMIT"
+                git push origin "refs/tags/${MAJOR}" --force
+                echo "Updated moving major tag ${MAJOR} -> ${TAG} (${COMMIT})." >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+          fi
+          if [ "$already_published" = "true" ]; then
+            echo "Release ${TAG} (${COMMIT}) is already published and verified." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Published release ${TAG} (${COMMIT})." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "To list or update this action in GitHub Marketplace, edit the release in the GitHub UI and enable 'Publish this Action to the GitHub Marketplace'." >> "$GITHUB_STEP_SUMMARY"
