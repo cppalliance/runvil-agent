@@ -60,12 +60,50 @@ dependencies = [
  "runvil-client 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=64607b7f65b900493a96b066a2c4b9b6b2b799e7)",
  "runvil-journal",
  "runvil-plugin-sdk",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "agent-mcp"
+version = "0.0.0"
+dependencies = [
+ "agent-auth",
+ "agent-host",
+ "agent-service",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rand 0.9.5",
+ "reqwest",
+ "runvil",
+ "runvil-client 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=64607b7f65b900493a96b066a2c4b9b6b2b799e7)",
+ "runvil-journal",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "agent-service"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -1129,6 +1167,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
+name = "httpdate"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1149,6 +1193,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -2309,6 +2354,8 @@ version = "0.0.0"
 dependencies = [
  "agent-auth",
  "agent-host",
+ "agent-mcp",
+ "agent-service",
  "clap",
  "harness-client",
  "runvil",

@@ -579,8 +579,11 @@ pub(crate) fn render_auth_failure(
     error_format: ErrorFormat,
     redactor: &Redactor,
 ) -> ExitCode {
-    eprintln!("{}", diag.render(error_format, redactor));
-    ExitCode::from(diag.exit_kind())
+    eprintln!(
+        "{}",
+        crate::diagnostics::render(diag, error_format, redactor)
+    );
+    crate::diagnostics::exit_code(diag.exit_kind())
 }
 
 async fn run_models_list(

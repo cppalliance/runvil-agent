@@ -14,6 +14,9 @@ runvil inspect <RUN_ID> [INSPECT_OPTIONS]
 runvil login [PROVIDER] [--no-open]
 runvil auth [ui | status | set | remove | test | login | add-endpoint] [AUTH_OPTIONS]
 runvil models [role [<ROLE> [<MODEL> | --clear]]] [--provider <ID>] [--json]
+runvil serve [--port <PORT>] [--idle-timeout <SECONDS>] [--search-rps <RPS>] [--no-keyring]
+runvil mcp [--url <URL>] [--port <PORT>] [--no-autostart] [--idle-timeout <SECONDS>] [--search-rps <RPS>] [--no-keyring]
+runvil service <install | uninstall | status | start | stop> [--port <PORT>] [--search-rps <RPS>] [--no-keyring] [--json]
 runvil --help-model
 runvil doc [TOPIC...] [PLUGIN_OPTIONS]
 ```
@@ -140,7 +143,35 @@ Credentials and role/endpoint settings store directly in the native OS keyring (
 | `runs [--journal <PATH>] [--json]` | List recorded runs in the journal. |
 | `inspect <RUN_ID> [--usage] [--top <N>] [--diff <BASE>] [--events] [--effects] [--store] [--vfs] [--at <SEQ>] [--task <ID>] [--json]` | Audit run timeline, token accounting, effects, and reconstructed files. |
 
+## MCP Server, `stdio` Bridge, and OS Service (`serve`, `mcp`, `service`)
+
+Runvil exposes a single-process localhost Streamable HTTP MCP daemon (`http://127.0.0.1:8190/mcp`) so multiple Cursor windows, Claude Code sessions, and concurrent prompt runs share one `TokenRatePacer` per `(service_host, api_key)` and one global Brave Search RPS queue. Multi-hour prompts (30m-2h+) run as detached background jobs inside `runvil serve` that survive client disconnects.
+
+| Command | Meaning |
+|---|---|
+| `serve [--port <PORT>] [--idle-timeout <SECONDS>] [--search-rps <RPS>] [--no-keyring]` | Run the foreground `127.0.0.1` Streamable HTTP MCP daemon (`/mcp`, `/health`) and publish `<home>/.runvil/run/daemon.json`. |
+| `mcp [--url <URL>] [--port <PORT>] [--no-autostart] [--idle-timeout <SECONDS>] [--search-rps <RPS>] [--no-keyring]` | Lightweight `stdio` MCP bridge that discovers or auto-starts a single detached `runvil serve` daemon and multiplexes JSON-RPC calls onto it. |
+| `service install [--port <PORT>] [--search-rps <RPS>] [--no-keyring] [--json]` | Register `runvil serve` as an OS user logon service (Windows Task Scheduler `RunvilAgentServe`, macOS LaunchAgent, or Linux `systemd --user`), start it, and print a `.cursor/mcp.json` snippet. |
+| `service status \| start \| stop \| uninstall [--json]` | Inspect service registration + live health, start/stop the background daemon, or remove the OS logon service. |
+
+MCP client configuration (`.cursor/mcp.json`, Claude Code, or Codex CLI):
+
+- **Always-on OS service (HTTP URL, 1 process total):**
+  ```json
+  { "mcpServers": { "runvil": { "url": "http://127.0.0.1:8190/mcp" } } }
+  ```
+- **On-demand auto-start (`stdio` bridge):**
+  ```json
+  { "mcpServers": { "runvil": { "command": "runvil", "args": ["mcp"] } } }
+  ```
+
+MCP tools (9) and resources (`runvil://`):
+
+- Tools: `runvil_doc`, `runvil_check`, `runvil_run`, `runvil_replay`, `runvil_step`, `runvil_continue`, `runvil_inspect`, `runvil_cancel`, `runvil_models` (plus MCP `tasks/get`, `tasks/result`, `tasks/cancel`, `tasks/list`).
+- Long-running workflow: `runvil_run`/`runvil_replay`/`runvil_step`/`runvil_continue` wait up to `wait_seconds` (default 25s, `0..=120`) inline and return `{ status: "running", job_id, progress }` if still running; poll live telemetry or wait for completion with `runvil_inspect(job_id, wait_seconds)`, probe recorded journal failures with automatic `failure` digest + windowed `events`/`effects` (`from_seq`, `limit`, `tail`) + single-file `read_store`/`read_vfs`, and stop a job explicitly with `runvil_cancel(job_id)`.
+- Resources: `runvil://docs/index`, `runvil://docs/model-card`, `runvil://docs/{topic}`, `runvil://models/roles` (read-only; credentials stay write-only via `runvil login` / `runvil auth`).
+
 ## Environment Variables & Exit Codes
 
-- `RUNVIL_MODEL`, `RUNVIL_GATEWAY_URL`, `RUNVIL_GATEWAY_API_KEY`, `BRAVE_API_KEY`, `RUNVIL_SEARCH_RPS`, `BRAVE_SEARCH_BASE_URL`, `<PROVIDER>_BASE_URL`, `RUNVIL_CREDENTIALS_DIR`, `RUNVIL_JOURNAL`, `RUNVIL_INCLUDE_DIRS`.
+- `RUNVIL_MODEL`, `RUNVIL_GATEWAY_URL`, `RUNVIL_GATEWAY_API_KEY`, `BRAVE_API_KEY`, `RUNVIL_SEARCH_RPS`, `BRAVE_SEARCH_BASE_URL`, `<PROVIDER>_BASE_URL`, `RUNVIL_CREDENTIALS_DIR`, `RUNVIL_JOURNAL`, `RUNVIL_INCLUDE_DIRS`, `RUNVIL_SERVE_PORT`, `RUNVIL_RUN_DIR`.
 - Exit codes: `0` success/paused, `1` runtime error, `2` CLI usage/parse/`--check` failure, `3` Gateway or provider auth/config/transport failure, `4` timeout or signal cancel, `5` plugin load failure.

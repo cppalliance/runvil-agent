@@ -2,15 +2,17 @@
 //!
 //! ## Invariants
 //!
-//! - Binary-only leaf crate with zero `src/lib.rs` surface; all execution host
-//!   logic lives in `agent-host`.
-//! - Final prompt text goes to `stdout`; diagnostics, warnings, and run
-//!   summaries go to `stderr` after secret redaction.
+//! - Binary-only leaf crate with zero `src/lib.rs` surface; execution logic
+//!   lives in `agent-host`, credentials in `agent-auth`, daemon lifecycle in
+//!   `agent-service`, and MCP transport/protocol in `agent-mcp`.
+//! - Final prompt text or JSON-RPC frames go to `stdout`; diagnostics,
+//!   warnings, and run summaries go to `stderr` after secret redaction.
 
 mod auth_cmd;
 mod cli;
 mod diagnostics;
 mod inspect;
+mod mcp_cmd;
 
 use std::env;
 use std::io::{self, Write};
@@ -25,26 +27,72 @@ use crate::diagnostics::{Diagnostic, ErrorFormat, ExitKind};
 
 const MODEL_WORKFLOW_CARD: &str = include_str!("../../../docs/model-card.md");
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let outcome = match cli::parse(env::args().skip(1)) {
         Ok(outcome) => outcome,
         Err(error) => {
             let error_format = error.error_format;
             let redactor = Redactor::from_env(None, None);
-            let diag = Diagnostic::from(error);
-            eprintln!("{}", diag.render(error_format, &redactor));
+            let diag = diagnostics::from_cli_error(error);
+            eprintln!("{}", diagnostics::render(&diag, error_format, &redactor));
             if error_format == ErrorFormat::Text {
                 eprintln!("\n{}", cli::usage());
             }
-            return ExitCode::from(ExitKind::UsageOrCheck);
+            return diagnostics::exit_code(ExitKind::UsageOrCheck);
         }
     };
 
+    if let ParseOutcome::Help(text) = outcome {
+        print!("{text}");
+        return ExitCode::SUCCESS;
+    }
+
+    // `runvil serve` uses a multi-thread Tokio runtime so concurrent multi-hour
+    // prompt jobs never block control-plane HTTP RPCs; `runvil mcp` and CLI
+    // commands stay lean on a single-thread runtime.
+    let runtime = if matches!(outcome, ParseOutcome::Serve(_)) {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    };
+
+    let Ok(rt) = runtime else {
+        eprintln!("error[runtime.init]: failed to initialize Tokio runtime");
+        return diagnostics::exit_code(ExitKind::Runtime);
+    };
+    rt.block_on(dispatch(outcome))
+}
+
+async fn dispatch(outcome: ParseOutcome) -> ExitCode {
     match outcome {
-        ParseOutcome::Help(text) => {
-            print!("{text}");
-            ExitCode::SUCCESS
+        ParseOutcome::Help(_) => ExitCode::SUCCESS,
+        ParseOutcome::Mcp(args) => {
+            let redactor = Redactor::from_env(None, None);
+            match mcp_cmd::execute_mcp(*args).await {
+                Ok(Some(text)) => emit_stdout(&text, ErrorFormat::Text),
+                Ok(None) => ExitCode::SUCCESS,
+                Err((diag, fmt)) => render_error(&diag, fmt, &redactor),
+            }
+        }
+        ParseOutcome::Serve(args) => {
+            let redactor = Redactor::from_env(None, None);
+            match mcp_cmd::execute_serve(*args).await {
+                Ok(Some(text)) => emit_stdout(&text, ErrorFormat::Text),
+                Ok(None) => ExitCode::SUCCESS,
+                Err((diag, fmt)) => render_error(&diag, fmt, &redactor),
+            }
+        }
+        ParseOutcome::Service(args) => {
+            let redactor = Redactor::from_env(None, None);
+            match mcp_cmd::execute_service(*args).await {
+                Ok(Some(text)) => emit_stdout(&text, ErrorFormat::Text),
+                Ok(None) => ExitCode::SUCCESS,
+                Err((diag, fmt)) => render_error(&diag, fmt, &redactor),
+            }
         }
         ParseOutcome::HelpModel => {
             let Ok(res) = tokio::task::spawn_blocking(|| {
@@ -52,7 +100,7 @@ async fn main() -> ExitCode {
             })
             .await
             else {
-                return ExitCode::from(ExitKind::Runtime);
+                return diagnostics::exit_code(ExitKind::Runtime);
             };
             match res {
                 Ok(index) => {
@@ -69,7 +117,7 @@ async fn main() -> ExitCode {
                 tokio::task::spawn_blocking(move || agent_host::render_help(&plugins, &topics))
                     .await
             else {
-                return ExitCode::from(ExitKind::Runtime);
+                return diagnostics::exit_code(ExitKind::Runtime);
             };
             match res {
                 Ok(markdown) => emit_stdout(&markdown, error_format),
@@ -247,8 +295,8 @@ fn emit_dumped(dumped_dir: Option<&Path>, dumped_files: usize) {
 }
 
 fn render_error(diag: &Diagnostic, error_format: ErrorFormat, redactor: &Redactor) -> ExitCode {
-    eprintln!("{}", diag.render(error_format, redactor));
-    ExitCode::from(diag.exit_kind())
+    eprintln!("{}", diagnostics::render(diag, error_format, redactor));
+    diagnostics::exit_code(diag.exit_kind())
 }
 
 fn emit_stdout(text: &str, error_format: ErrorFormat) -> ExitCode {

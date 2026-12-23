@@ -20,7 +20,7 @@ Runvil pairs Markdown prose with sandboxed Lua 5.5 to turn agent prompts into fa
 - **Deterministic prompting engine:** Prose drives model reasoning while Lua controls branching, parallel fan-out, tools, and state.
 - **Time-travel debugging and rewind:** Record runs in SQLite (`--journal`), pause at breakpoints (`--stop-after`), inspect intermediate state (`inspect`), and prefix-replay (`replay`) downstream edits without re-running prior LLM or search calls.
 - **Token optimization:** Built-in per-section token accounting, top-call attribution, run diffs, and deterministic Lua filtering cut wasted rounds.
-- **Automated prompt engineering:** Instant static checks (`--check`), structured diagnostics (`--error-format json`), and self-hosted docs let coding agents write, test, and tune prompts autonomously.
+- **Automated prompt engineering:** Instant static checks (`--check`), structured diagnostics (`--error-format json`), self-hosted docs, and a built-in localhost Streamable HTTP + `stdio` MCP server (`runvil serve`, `runvil mcp`, `runvil service install`) let coding agents write, run, and debug prompts autonomously while sharing rate-limit pacers across concurrent runs.
 
 ## Hello World
 

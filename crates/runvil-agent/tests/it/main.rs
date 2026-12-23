@@ -12,4 +12,5 @@ mod common;
 mod auth_and_credentials;
 mod check_and_run;
 mod journal_and_inspect;
+mod mcp_and_service;
 mod providers_and_gateway;

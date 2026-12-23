@@ -16,6 +16,8 @@ path = "src/main.rs"
 [dependencies]
 agent-auth.workspace = true
 agent-host.workspace = true
+agent-mcp.workspace = true
+agent-service.workspace = true
 clap.workspace = true
 runvil.workspace = true
 runvil-client.workspace = true

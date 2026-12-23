@@ -44,74 +44,111 @@ fn check_crate_rules(
     all_crates: &[CrateInfo],
     violations: &mut Vec<String>,
 ) {
-    let all_deps = krate.deps.iter().chain(&krate.dev_deps);
+    let all_deps: Vec<&str> = krate
+        .deps
+        .iter()
+        .chain(&krate.dev_deps)
+        .map(String::as_str)
+        .collect();
     match krate.package.as_str() {
-        "agent-auth" => {
-            for dep in all_deps {
-                if dep == "clap" {
+        "agent-auth" => check_zero_workspace_crate(krate, all_crates, &all_deps, true, violations),
+        "agent-host" => check_zero_workspace_crate(krate, all_crates, &all_deps, false, violations),
+        "agent-service" => {
+            check_zero_workspace_crate(krate, all_crates, &all_deps, true, violations);
+            for dep in &all_deps {
+                if matches!(*dep, "reqwest" | "hyper") {
                     violations.push(format!(
-                        "{}: agent-auth must not depend on `clap`",
-                        krate.dir.display()
-                    ));
-                }
-                if all_crates.iter().any(|other| &other.package == dep) {
-                    violations.push(format!(
-                        "{}: agent-auth must depend on zero workspace crates, found `{dep}`",
-                        krate.dir.display()
-                    ));
-                }
-                if dep.ends_with("-plugin") || dep == "runvil-plugin-sdk" {
-                    violations.push(format!(
-                        "{}: `agent-auth` must not depend on plugin crate `{dep}`",
+                        "{}: `agent-service` must stay lightweight without `{dep}`",
                         krate.dir.display()
                     ));
                 }
             }
         }
-        "agent-host" => {
-            for dep in all_deps {
-                if dep == "clap" {
-                    violations.push(format!(
-                        "{}: agent-host must not depend on `clap`",
-                        krate.dir.display()
-                    ));
-                }
-                if all_crates.iter().any(|other| &other.package == dep) {
-                    violations.push(format!(
-                        "{}: agent-host must depend on zero workspace crates, found `{dep}`",
-                        krate.dir.display()
-                    ));
-                }
-            }
-        }
-        "runvil-agent" => {
-            let lib_rs = root.join(&krate.dir).join("src").join("lib.rs");
-            if lib_rs.exists() {
-                violations.push(format!(
-                    "{}: leaf binary crate `runvil-agent` must not expose `src/lib.rs`",
-                    lib_rs.display()
-                ));
-            }
-            for dep in all_deps {
-                if dep == "build-checks" {
-                    violations.push(format!(
-                        "{}: product crate must not depend on `build-checks`",
-                        krate.dir.display()
-                    ));
-                }
-                if dep.ends_with("-plugin") || dep == "runvil-plugin-sdk" {
-                    violations.push(format!(
-                        "{}: `runvil-agent` must not depend directly on plugin crate `{dep}` (plugins belong in `agent-host`)",
-                        krate.dir.display()
-                    ));
-                }
-            }
-        }
+        "agent-mcp" => check_mcp_crate(krate, &all_deps, violations),
+        "runvil-agent" => check_leaf_binary(root, krate, &all_deps, violations),
         "build-checks" => {}
         other => violations.push(format!(
             "{}: unrecognized workspace package `{other}`",
             krate.dir.display()
         )),
+    }
+}
+
+fn check_zero_workspace_crate(
+    krate: &CrateInfo,
+    all_crates: &[CrateInfo],
+    all_deps: &[&str],
+    forbid_plugins: bool,
+    violations: &mut Vec<String>,
+) {
+    for dep in all_deps {
+        if *dep == "clap" {
+            violations.push(format!(
+                "{}: {} must not depend on `clap`",
+                krate.dir.display(),
+                krate.package
+            ));
+        }
+        if all_crates.iter().any(|other| other.package == *dep) {
+            violations.push(format!(
+                "{}: {} must depend on zero workspace crates, found `{dep}`",
+                krate.dir.display(),
+                krate.package
+            ));
+        }
+        if forbid_plugins && (dep.ends_with("-plugin") || *dep == "runvil-plugin-sdk") {
+            violations.push(format!(
+                "{}: `{}` must not depend on plugin crate `{dep}`",
+                krate.dir.display(),
+                krate.package
+            ));
+        }
+    }
+}
+
+fn check_mcp_crate(krate: &CrateInfo, all_deps: &[&str], violations: &mut Vec<String>) {
+    for dep in all_deps {
+        if matches!(*dep, "clap" | "build-checks" | "runvil-agent") {
+            violations.push(format!(
+                "{}: agent-mcp must not depend on `{dep}`",
+                krate.dir.display()
+            ));
+        }
+        if dep.ends_with("-plugin") || *dep == "runvil-plugin-sdk" {
+            violations.push(format!(
+                "{}: `agent-mcp` must not depend directly on plugin crate `{dep}` (plugins belong in `agent-host`)",
+                krate.dir.display()
+            ));
+        }
+    }
+}
+
+fn check_leaf_binary(
+    root: &Path,
+    krate: &CrateInfo,
+    all_deps: &[&str],
+    violations: &mut Vec<String>,
+) {
+    let lib_rs = root.join(&krate.dir).join("src").join("lib.rs");
+    if lib_rs.exists() {
+        violations.push(format!(
+            "{}: leaf binary crate `runvil-agent` must not expose `src/lib.rs`",
+            lib_rs.display()
+        ));
+    }
+    for dep in all_deps {
+        if *dep == "build-checks" {
+            violations.push(format!(
+                "{}: product crate must not depend on `build-checks`",
+                krate.dir.display()
+            ));
+        }
+        if dep.ends_with("-plugin") || *dep == "runvil-plugin-sdk" {
+            violations.push(format!(
+                "{}: `runvil-agent` must not depend directly on plugin crate `{dep}` (plugins belong in `agent-host`)",
+                krate.dir.display()
+            ));
+        }
     }
 }
 

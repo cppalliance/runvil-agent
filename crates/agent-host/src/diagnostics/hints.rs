@@ -1,4 +1,4 @@
-//! Fix-hint and diagnostic code classification for CLI and Runvil errors.
+//! Fix-hint and diagnostic code classification for CLI, MCP, and Runvil errors.
 
 use runvil::{Error, ErrorCode, ErrorFact};
 use serde_json::Value;

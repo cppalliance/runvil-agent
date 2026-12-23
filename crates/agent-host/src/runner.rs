@@ -30,12 +30,13 @@ use crate::plugins::{
     DiscoveredPlugins, PluginOptions, PluginSearchConfig, PluginTier, default_user_plugin_dir,
     discover_plugins,
 };
+use crate::progress::{ProgressObserver, ProgressRecorder, RunCancel, RunProgress};
 use crate::prompts::{AgentPromptFinder, PromptDiscovery};
 use crate::redact::Redactor;
 use crate::sys;
 use crate::trace::{NoopRecorder, TraceRecorder, TraceRunHeader, TraceTarget};
 
-pub use self::broker::{CustomProviderSpec, ModelOptions};
+pub use self::broker::{CustomProviderSpec, ModelOptions, SharedRuntime};
 pub use self::journal::{JournalOptions, ReplaySpec, resolve_journal_path};
 
 const CANCEL_GRACE_WINDOW: Duration = Duration::from_secs(2);
@@ -257,6 +258,14 @@ struct JournalState {
     handle: Option<Journal>,
     session: Option<Session>,
     pre_resolved_args: Option<String>,
+    _path_guard: Option<broker::JournalPathGuard>,
+}
+
+#[derive(Default)]
+struct SharedHooks {
+    runtime: Option<SharedRuntime>,
+    cancel: Option<RunCancel>,
+    progress: Option<RunProgress>,
 }
 
 struct ExecEnv {
@@ -264,6 +273,7 @@ struct ExecEnv {
     assets: PreparedAssets,
     jstate: JournalState,
     redactor: Redactor,
+    hooks: SharedHooks,
 }
 
 const CLI_DOC_PACK: PackInfo = PackInfo::new("runvil/cli")
@@ -366,7 +376,35 @@ pub fn render_help(plugins: &PluginOptions, topics: &[String]) -> Result<String,
 /// discovery, journal opening/forking, prompt parsing, model/tool execution,
 /// or output writing fails, or if the run is canceled by timeout or signal.
 pub async fn execute(request: RunRequest) -> Result<RunOutcome, HostFailure> {
-    let (host, env) = prepare_host_and_env(request).await?;
+    let (host, env) = prepare_host_and_env(request, SharedHooks::default()).await?;
+    let (result, drop_mode) = execute_with_host(&host, env).await;
+    drop_host(host, drop_mode).await;
+    result
+}
+
+/// Executes, checks, or replays a Runvil prompt using a process-wide
+/// [`SharedRuntime`] (sharing rate-limit pacers, optional loopback web-search
+/// proxy, and in-process journal path locking), external [`RunCancel`], and
+/// optional live [`RunProgress`] observer.
+///
+/// Unlike [`execute`], this does not install per-run OS signal cancellation
+/// listeners; callers steer cancellation explicitly via `cancel`.
+///
+/// # Errors
+/// Returns [`HostFailure`] on setup, parse, plugin, journal, runtime, timeout,
+/// or explicit cancellation failure.
+pub async fn execute_shared(
+    request: RunRequest,
+    runtime: &SharedRuntime,
+    cancel: RunCancel,
+    progress: Option<RunProgress>,
+) -> Result<RunOutcome, HostFailure> {
+    let hooks = SharedHooks {
+        runtime: Some(runtime.clone()),
+        cancel: Some(cancel),
+        progress,
+    };
+    let (host, env) = prepare_host_and_env(request, hooks).await?;
     let (result, drop_mode) = execute_with_host(&host, env).await;
     drop_host(host, drop_mode).await;
     result
@@ -374,6 +412,7 @@ pub async fn execute(request: RunRequest) -> Result<RunOutcome, HostFailure> {
 
 async fn prepare_host_and_env(
     mut request: RunRequest,
+    hooks: SharedHooks,
 ) -> Result<(Arc<Host>, ExecEnv), HostFailure> {
     let mut redactor = Redactor::from_env(
         request.model.gateway_key.as_deref(),
@@ -393,16 +432,34 @@ async fn prepare_host_and_env(
         Err(error) => return Err(parse_failure(error, redactor, initial_display, offline)),
     };
 
-    let replay_preflight = match request.journal.replay.take() {
+    let (replay_preflight, replay_guard) = match request.journal.replay.take() {
         Some(spec) => {
+            let jpath = journal::resolve_journal_path(request.journal.journal.as_deref());
+            let guard = match hooks.runtime.as_ref() {
+                Some(rt) => match rt.acquire_journal_path(&jpath) {
+                    Ok(g) => Some(g),
+                    Err(source) => {
+                        return Err(HostFailure::new(
+                            HostError::Journal {
+                                code: "journal.in_use",
+                                source: Box::new(source),
+                            },
+                            redactor,
+                            initial_display,
+                            offline,
+                        ));
+                    }
+                },
+                None => None,
+            };
             match journal::load_replay_preflight(request.journal.journal.as_deref(), spec).await {
-                Ok(pre) => Some(pre),
+                Ok(pre) => (Some(pre), guard),
                 Err(kind) => {
                     return Err(HostFailure::new(kind, redactor, initial_display, offline));
                 }
             }
         }
-        None => None,
+        None => (None, None),
     };
 
     let (prompt_path, fallback_args) =
@@ -425,21 +482,30 @@ async fn prepare_host_and_env(
         discovery,
         discovered_plugins,
         fallback_args,
-        replay_preflight,
+        (replay_preflight, replay_guard),
         search_rps,
         redactor,
+        hooks,
     )
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pipeline stage assembling host and execution environment"
+)]
 async fn assemble_host(
     mut request: RunRequest,
     discovery: PromptDiscovery,
     discovered_plugins: DiscoveredPlugins,
     fallback_args: Option<String>,
-    replay_preflight: Option<journal::ReplayPreflight>,
+    replay: (
+        Option<journal::ReplayPreflight>,
+        Option<broker::JournalPathGuard>,
+    ),
     search_rps: Option<f64>,
     redactor: Redactor,
+    hooks: SharedHooks,
 ) -> Result<(Arc<Host>, ExecEnv), HostFailure> {
     let offline = request.model.offline;
     let mut warnings = discovery.warnings.clone();
@@ -455,7 +521,9 @@ async fn assemble_host(
         &discovery,
         raw_model.as_deref(),
         fallback_args.as_deref(),
-        replay_preflight,
+        replay.0,
+        replay.1,
+        hooks.runtime.as_ref(),
     )
     .await
     {
@@ -538,6 +606,7 @@ async fn assemble_host(
             assets,
             jstate,
             redactor,
+            hooks,
         },
     ))
 }
@@ -627,6 +696,8 @@ async fn prepare_journal_state(
     raw_model: Option<&str>,
     fallback_args: Option<&str>,
     replay_preflight: Option<journal::ReplayPreflight>,
+    replay_guard: Option<broker::JournalPathGuard>,
+    runtime: Option<&SharedRuntime>,
 ) -> Result<(JournalState, Vec<String>), HostError> {
     let explicit_journal = journal::explicit_journal_path(request.journal.journal.as_deref());
     let needs_journal = !request.check
@@ -640,6 +711,7 @@ async fn prepare_journal_state(
                 handle: None,
                 session: None,
                 pre_resolved_args: None,
+                _path_guard: None,
             },
             Vec::new(),
         ));
@@ -671,6 +743,20 @@ async fn prepare_journal_state(
     .map_err(|error| enrich_parse_error(error, discovery, &[], &[]))?;
 
     let jpath = explicit_journal.unwrap_or_else(journal::default_journal_path);
+    let path_guard = if replay_guard.is_some() {
+        replay_guard
+    } else if let Some(rt) = runtime {
+        Some(
+            rt.acquire_journal_path(&jpath)
+                .map_err(|source| HostError::Journal {
+                    code: "journal.in_use",
+                    source: Box::new(source),
+                })?,
+        )
+    } else {
+        None
+    };
+
     let launch = Launch {
         prompt: discovery.prompt_display.clone(),
         args: resolved_args.clone(),
@@ -689,6 +775,7 @@ async fn prepare_journal_state(
                 handle: None,
                 session: None,
                 pre_resolved_args: Some(resolved_args),
+                _path_guard: path_guard,
             },
             Vec::new(),
         ));
@@ -699,6 +786,7 @@ async fn prepare_journal_state(
             handle: Some(opened.journal),
             session: Some(opened.session),
             pre_resolved_args: Some(resolved_args),
+            _path_guard: path_guard,
         },
         opened.warnings,
     ))
@@ -838,6 +926,7 @@ async fn build_run_setup(
         env.assets.search_rps,
         &env.assets.web_search_cell,
         &mut env.redactor,
+        env.hooks.runtime.as_ref(),
     )
     .await
     .map_err(|error| {
@@ -863,8 +952,17 @@ async fn build_run_setup(
     })?;
 
     let setup = if let Some(ref session) = env.jstate.session {
-        if let Some(ref recorder) = trace_recorder {
-            session.set_observer(Arc::clone(recorder) as Arc<dyn RecordObserver>);
+        let trace_obs = trace_recorder
+            .as_ref()
+            .map(|rec| Arc::clone(rec) as Arc<dyn RecordObserver>);
+        if let Some(ref prog) = env.hooks.progress {
+            session.set_observer(Arc::new(ProgressObserver::new(
+                trace_obs,
+                prog.clone(),
+                env.redactor.clone(),
+            )));
+        } else if let Some(obs) = trace_obs {
+            session.set_observer(obs);
         }
         let mut setup = session
             .setup(broker_res.broker, Arc::new(TokioTimer))
@@ -876,9 +974,17 @@ async fn build_run_setup(
         }
         setup
     } else {
-        let recorder: Arc<dyn RunRecorder> = match &trace_recorder {
+        let base_recorder: Arc<dyn RunRecorder> = match &trace_recorder {
             Some(recorder) => Arc::clone(recorder) as Arc<dyn RunRecorder>,
             None => Arc::new(NoopRecorder::new()),
+        };
+        let recorder: Arc<dyn RunRecorder> = match &env.hooks.progress {
+            Some(prog) => Arc::new(ProgressRecorder::new(
+                base_recorder,
+                prog.clone(),
+                env.redactor.clone(),
+            )),
+            None => base_recorder,
         };
         let mut setup = RunSetup::new(recorder, broker_res.broker, TokioTimer)
             .args(args_json)
@@ -926,12 +1032,15 @@ async fn drive_and_finalize(
         .request
         .timeout
         .map(|secs| Duration::from_secs(secs.get()));
-    let report_result = match drive_with_limits(&mut run_future, &control, timeout).await {
-        Ok(res) => res,
-        Err(cause) => {
-            return handle_cancel(cause, run_future, trace_recorder.as_ref(), env).await;
-        }
-    };
+    let external_cancel = env.hooks.cancel.clone();
+    let report_result =
+        match drive_with_limits(&mut run_future, &control, timeout, external_cancel.as_ref()).await
+        {
+            Ok(res) => res,
+            Err(cause) => {
+                return handle_cancel(cause, run_future, trace_recorder.as_ref(), env).await;
+            }
+        };
     drop(run_future);
 
     let report = match report_result {
@@ -1435,6 +1544,7 @@ async fn drive_with_limits<F, T>(
     run_future: &mut Pin<Box<F>>,
     control: &RunControl,
     timeout: Option<Duration>,
+    external_cancel: Option<&RunCancel>,
 ) -> Result<T, CancelCause>
 where
     F: std::future::Future<Output = T>,
@@ -1447,16 +1557,31 @@ where
         }
     };
 
-    tokio::select! {
-        biased;
-        result = &mut *run_future => Ok(result),
-        () = sleep => {
-            control.cancel();
-            Err(CancelCause::Timeout(timeout_secs))
+    if let Some(cancel) = external_cancel {
+        tokio::select! {
+            biased;
+            result = &mut *run_future => Ok(result),
+            () = cancel.canceled() => {
+                control.cancel();
+                Err(CancelCause::Signal("CANCEL"))
+            }
+            () = sleep => {
+                control.cancel();
+                Err(CancelCause::Timeout(timeout_secs))
+            }
         }
-        signal = sys::shutdown_signal() => {
-            control.cancel();
-            Err(CancelCause::Signal(signal))
+    } else {
+        tokio::select! {
+            biased;
+            result = &mut *run_future => Ok(result),
+            () = sleep => {
+                control.cancel();
+                Err(CancelCause::Timeout(timeout_secs))
+            }
+            signal = sys::shutdown_signal() => {
+                control.cancel();
+                Err(CancelCause::Signal(signal))
+            }
         }
     }
 }
@@ -1844,6 +1969,90 @@ mod tests {
         );
         let trace_text = fs::read_to_string(&trace_path).unwrap();
         assert!(!trace_text.contains(secret), "{trace_text}");
+    }
+
+    #[tokio::test]
+    async fn shared_runtime_tracks_progress_guards_journal_and_inspects_failure_digest() {
+        let temp = TempDir::new().unwrap();
+        let prompt = temp.path().join("fail_after_write.md");
+        let journal = temp.path().join("j.db");
+        fs::write(
+            &prompt,
+            "---\nname: fail_probe\ndescription: Fail probe\nrunvil: 0\n---\n\n\
+             ## Step1\n\n```lua\nstore.write('notes.txt', 'hello from step 1')\nlog('step1 done')\n```\n\n\
+             ## Step2\n\n```lua\nerror('boom in step 2')\n```\n",
+        )
+        .unwrap();
+
+        let runtime = SharedRuntime::new();
+        let progress = RunProgress::new();
+        let mut req = test_request(prompt);
+        req.model.offline = true;
+        req.journal.journal = Some(journal.clone());
+
+        // Guard rejects duplicate in-process journal writer on same path.
+        let held = runtime.acquire_journal_path(&journal).expect("first lock");
+        let err = execute_shared(req.clone(), &runtime, RunCancel::new(), None)
+            .await
+            .unwrap_err();
+        let diag = crate::diagnostics::Diagnostic::from_host_failure(&err);
+        assert_eq!(diag.code(), "journal.in_use");
+        drop(held);
+
+        // Now run cleanly to failure and inspect live progress + failure digest + store file.
+        let err = execute_shared(req, &runtime, RunCancel::new(), Some(progress.clone()))
+            .await
+            .unwrap_err();
+        let diag = crate::diagnostics::Diagnostic::from_host_failure(&err);
+        assert_eq!(diag.code(), "lua.runtime");
+        let snap = progress.snapshot();
+        assert!(snap.sequence >= 2);
+        assert_eq!(snap.current_section.as_deref(), Some("Step2"));
+
+        let runs = crate::inspect::list_runs_json(Some(&journal), &Redactor::default())
+            .await
+            .expect("list runs");
+        assert_eq!(runs.as_array().unwrap().len(), 1);
+        let run_id = RunId::from_raw(runs[0]["run_id"].as_i64().unwrap());
+
+        let mut query = crate::inspect::InspectQuery::summary(run_id, Some(journal.clone()));
+        query.read_store = Some(String::from("notes.txt"));
+        let summary = crate::inspect::inspect_run_json(&query, &Redactor::default())
+            .await
+            .expect("summary");
+        assert_eq!(summary["failure"]["failing_section"], "Step2");
+        assert!(
+            summary["failure"]["replay_hint"]
+                .as_str()
+                .unwrap()
+                .contains("until_before=\"Step2\"")
+        );
+        assert_eq!(summary["store_file"]["text"], "hello from step 1");
+
+        let mut tail_q = crate::inspect::InspectQuery::summary(run_id, Some(journal));
+        tail_q.kind = crate::inspect::InspectKind::Events;
+        tail_q.tail = Some(2);
+        let events = crate::inspect::inspect_run_json(&tail_q, &Redactor::default())
+            .await
+            .expect("events");
+        assert_eq!(events["events"]["returned"], 2);
+    }
+
+    #[test]
+    fn shared_runtime_bounds_pacer_leaders_at_64() {
+        let runtime = SharedRuntime::new();
+        for idx in 0_u8..70 {
+            let client = harness_client::DirectClient::with_endpoint(
+                "openai",
+                harness_client::Dialect::OpenAi,
+                "http://127.0.0.1:9999/v1",
+                "gpt-test",
+                runvil_client::SecretString::new(format!("sk-test-{idx}")).unwrap(),
+            )
+            .unwrap();
+            let _ = runtime.attach_pacer((String::from("openai"), [idx; 32]), client);
+        }
+        assert_eq!(runtime.pacer_leader_count(), 64);
     }
 
     fn test_request(prompt: PathBuf) -> RunRequest {

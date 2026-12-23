@@ -1,10 +1,12 @@
 //! Model, Gateway, multi-provider direct broker, key-scoped rate-pacer
 //! sharing, and Brave Search broker resolution.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::env;
+use std::fmt;
 use std::num::NonZeroU64;
-use std::sync::{Arc, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use harness_client::{
@@ -19,10 +21,174 @@ use runvil::model::{
 };
 use runvil::{BoxFuture, Error, ErrorCode, ErrorFact, ToolInfo};
 use runvil_client::{Gateway, GatewayClient, GatewayEndpoint, SecretString, with_fact};
+use runvil_journal::JournalError;
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
 use crate::redact::Redactor;
+
+const MAX_PACER_LEADERS: usize = 64;
+
+/// Process-wide shared runtime state hoisted across concurrent
+/// [`crate::execute_shared`] prompt runs:
+/// - Key-scoped `DirectClient` pacer leaders (`(host_scope, sha256(api_key))`,
+///   bounded to 64 LRU entries) so concurrent runs multiplex onto one
+///   `TokenRatePacer` and `reqwest::Client` pool per key.
+/// - Optional loopback direct Brave Search proxy (`POST /internal/web_search`),
+///   activated only for direct runs that actually have a Brave key configured.
+/// - In-process active SQLite journal path guard preventing intra-process
+///   lock races when two concurrent runs target the same journal file.
+#[derive(Clone, Default)]
+pub struct SharedRuntime {
+    pacer_leaders: Arc<Mutex<LruPacerPool>>,
+    direct_web_search_proxy: Option<(String, SecretString)>,
+    active_journals: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+#[derive(Default)]
+struct LruPacerPool {
+    entries: BTreeMap<(String, [u8; 32]), DirectClient>,
+    order: VecDeque<(String, [u8; 32])>,
+}
+
+impl LruPacerPool {
+    fn attach(&mut self, key: (String, [u8; 32]), client: DirectClient) -> DirectClient {
+        if let Some(shared) = self
+            .entries
+            .get(&key)
+            .map(|leader| client.clone().share_pacer_from(leader))
+        {
+            self.touch(&key);
+            return shared;
+        }
+        if self.entries.len() >= MAX_PACER_LEADERS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, client.clone());
+        client
+    }
+
+    fn touch(&mut self, key: &(String, [u8; 32])) {
+        if let Some(pos) = self.order.iter().position(|existing| existing == key) {
+            self.order.remove(pos);
+            self.order.push_back(key.clone());
+        }
+    }
+}
+
+impl fmt::Debug for SharedRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let active_journals = self
+            .active_journals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        f.debug_struct("SharedRuntime")
+            .field("pacer_leaders", &self.pacer_leader_count())
+            .field("active_journals", &active_journals)
+            .field(
+                "has_direct_web_search_proxy",
+                &self.direct_web_search_proxy.is_some(),
+            )
+            .finish()
+    }
+}
+
+impl SharedRuntime {
+    /// Creates an empty [`SharedRuntime`] pool.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Configures a loopback web-search proxy URL and bearer token used by
+    /// direct runs that have Brave Search configured.
+    #[must_use]
+    pub fn with_direct_web_search_proxy(mut self, url: String, token: SecretString) -> Self {
+        self.direct_web_search_proxy = Some((url, token));
+        self
+    }
+
+    /// Number of distinct `(host, key_hash)` pacer leaders currently cached.
+    #[must_use]
+    pub fn pacer_leader_count(&self) -> usize {
+        self.pacer_leaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
+    pub(super) fn attach_pacer(
+        &self,
+        key: (String, [u8; 32]),
+        client: DirectClient,
+    ) -> DirectClient {
+        self.pacer_leaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .attach(key, client)
+    }
+
+    pub(super) fn direct_web_search_proxy(&self) -> Option<(&str, &SecretString)> {
+        self.direct_web_search_proxy
+            .as_ref()
+            .map(|(url, tok)| (url.as_str(), tok))
+    }
+
+    pub(super) fn acquire_journal_path(
+        &self,
+        path: &Path,
+    ) -> Result<JournalPathGuard, JournalError> {
+        if path.as_os_str() == ":memory:" {
+            return Ok(JournalPathGuard {
+                set: Arc::clone(&self.active_journals),
+                key: None,
+            });
+        }
+        let key = normalize_journal_key(path);
+        let mut guard = self
+            .active_journals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !guard.insert(key.clone()) {
+            return Err(JournalError::InUse);
+        }
+        Ok(JournalPathGuard {
+            set: Arc::clone(&self.active_journals),
+            key: Some(key),
+        })
+    }
+}
+
+pub(super) struct JournalPathGuard {
+    set: Arc<Mutex<HashSet<PathBuf>>>,
+    key: Option<PathBuf>,
+}
+
+impl Drop for JournalPathGuard {
+    fn drop(&mut self) {
+        if let Some(ref key) = self.key {
+            let mut guard = self.set.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.remove(key);
+        }
+    }
+}
+
+fn normalize_journal_key(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
+}
 
 const MODEL_RECEIVE_TIMEOUT: Duration = Duration::from_secs(300);
 const MODEL_MAX_RESPONSE_BYTES: NonZeroU64 = {
@@ -207,6 +373,7 @@ pub(super) async fn resolve_broker(
     search_rps: Option<f64>,
     web_search_cell: &OnceLock<WebSearchResource>,
     redactor: &mut Redactor,
+    runtime: Option<&SharedRuntime>,
 ) -> Result<BrokerResolution, Error> {
     let explicit_gateway_url = options
         .gateway_url
@@ -257,6 +424,7 @@ pub(super) async fn resolve_broker(
             search_rps,
             web_search_cell,
             redactor,
+            runtime,
         )?
     {
         return Ok(direct_res);
@@ -332,6 +500,10 @@ fn parse_role_entries(
     Ok(out)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal broker resolution threads explicit/stored roles, runtime pool, and search resources"
+)]
 fn resolve_direct_composite(
     raw_model: Option<&str>,
     cli_roles: &[(ModelRole, String)],
@@ -340,6 +512,7 @@ fn resolve_direct_composite(
     search_rps: Option<f64>,
     web_search_cell: &OnceLock<WebSearchResource>,
     redactor: &mut Redactor,
+    runtime: Option<&SharedRuntime>,
 ) -> Result<Option<BrokerResolution>, Error> {
     let primary_is_direct = raw_model.is_some_and(|s| is_direct_slug(s, options));
     let cli_role_is_direct = cli_roles.iter().any(|(_, s)| is_direct_slug(s, options));
@@ -348,17 +521,19 @@ fn resolve_direct_composite(
         return Ok(None);
     }
 
-    let mut pacer_leaders: BTreeMap<(String, [u8; 32]), DirectClient> = BTreeMap::new();
+    let mut local_leaders: BTreeMap<(String, [u8; 32]), DirectClient> = BTreeMap::new();
     let mut by_model: BTreeMap<ModelId, DirectEntry> = BTreeMap::new();
     let mut by_server: BTreeMap<String, ModelId> = BTreeMap::new();
     let mut first_url: Option<String> = None;
 
     let mut register_slug = |slug: &str| -> Result<ModelId, Error> {
         let mut built = build_single_direct_client(slug, options, redactor)?;
-        if let Some(leader) = pacer_leaders.get(&built.pacer_key) {
+        if let Some(shared) = runtime {
+            built.client = shared.attach_pacer(built.pacer_key, built.client);
+        } else if let Some(leader) = local_leaders.get(&built.pacer_key) {
             built.client = built.client.share_pacer_from(leader);
         } else {
-            pacer_leaders.insert(built.pacer_key, built.client.clone());
+            local_leaders.insert(built.pacer_key, built.client.clone());
         }
         if first_url.is_none() {
             first_url = Some(built.url);
@@ -412,7 +587,15 @@ fn resolve_direct_composite(
     if let Some(resource) =
         resolve_brave_web_search(options.brave_key.as_deref(), search_rps, redactor)?
     {
-        let _ = web_search_cell.set(resource);
+        let final_resource = match runtime.and_then(SharedRuntime::direct_web_search_proxy) {
+            Some((proxy_url, proxy_token)) => {
+                redactor.add_secret(proxy_token.expose_secret());
+                WebSearchResource::gateway_url(proxy_url, Some(proxy_token.clone()))
+                    .map_err(|err| with_fact(err, ErrorFact::Reason, "plugin_resources"))?
+            }
+            None => resource,
+        };
+        let _ = web_search_cell.set(final_resource);
     }
 
     Ok(Some(BrokerResolution {

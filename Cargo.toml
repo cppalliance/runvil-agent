@@ -12,14 +12,21 @@ repository = "https://github.com/cppalliance/runvil-agent"
 [workspace.dependencies]
 agent-auth = { path = "crates/agent-auth", version = "0.0.0" }
 agent-host = { path = "crates/agent-host", version = "0.0.0" }
+agent-mcp = { path = "crates/agent-mcp", version = "0.0.0" }
+agent-service = { path = "crates/agent-service", version = "0.0.0" }
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23"
 # bashkit-plugin = { package = "plugin-bashkit", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-bashkit", rev = "87750707f83c74953a373a6c5e1aa1faa4d36cf1", default-features = false }
+bytes = "1"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 harness-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "64607b7f65b900493a96b066a2c4b9b6b2b799e7" }
+http = "1"
+http-body-util = "0.1"
 httparse = "1"
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["http1", "server", "server-graceful", "tokio"] }
 keyring-core = "1"
 lexical-plugin = { package = "plugin-lexical", version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "64607b7f65b900493a96b066a2c4b9b6b2b799e7", default-features = false }
 proc-macro2 = { version = "1", features = ["span-locations"] }

@@ -10,24 +10,25 @@ use std::path::Path;
 use syn::spanned::Spanned;
 use syn::{Attribute, Item, Meta, UseTree, Visibility};
 
-/// Checks that `crates/agent-host/src/lib.rs` stays a pure re-export facade.
+/// Checks that library crate `src/lib.rs` files stay pure re-export facades.
 #[must_use]
 pub fn facade_shape_violations(root: &Path) -> Vec<String> {
-    let lib_path = root
-        .join("crates")
-        .join("agent-host")
-        .join("src")
-        .join("lib.rs");
-    let text = match fs::read_to_string(&lib_path) {
-        Ok(text) => text,
-        Err(err) => {
-            return vec![format!(
+    let mut violations = Vec::new();
+    for krate in ["agent-host", "agent-service", "agent-mcp"] {
+        let crate_dir = root.join("crates").join(krate);
+        if !crate_dir.exists() {
+            continue;
+        }
+        let lib_path = crate_dir.join("src").join("lib.rs");
+        match fs::read_to_string(&lib_path) {
+            Ok(text) => violations.extend(check_facade_source(&lib_path, &text)),
+            Err(err) => violations.push(format!(
                 "{}: unreadable facade source: {err}",
                 lib_path.display()
-            )];
+            )),
         }
-    };
-    check_facade_source(&lib_path, &text)
+    }
+    violations
 }
 
 fn check_facade_source(file: &Path, text: &str) -> Vec<String> {

@@ -23,6 +23,9 @@ pub(crate) enum ParseOutcome {
     Doc(Box<DocArgs>),
     Auth(Box<AuthArgs>),
     Models(Box<ModelsArgs>),
+    Serve(Box<ServeArgs>),
+    Mcp(Box<McpArgs>),
+    Service(Box<ServiceArgs>),
     Run {
         request: Box<RunRequest>,
         no_keyring: bool,
@@ -30,6 +33,144 @@ pub(crate) enum ParseOutcome {
     },
     Runs(RunsArgs),
     Inspect(Box<InspectArgs>),
+}
+
+#[derive(Debug, PartialEq, Args)]
+pub(crate) struct ServeArgs {
+    #[arg(
+        long,
+        value_name = "PORT",
+        help = "Loopback TCP port on 127.0.0.1 (overrides RUNVIL_SERVE_PORT; default 8190; 0 for ephemeral)"
+    )]
+    pub(crate) port: Option<u16>,
+    #[arg(
+        long = "idle-timeout",
+        value_name = "SECONDS",
+        value_parser = parse_positive_u64,
+        help = "Exit automatically after SECONDS with zero active jobs (omit to stay running)"
+    )]
+    pub(crate) idle_timeout: Option<NonZeroU64>,
+    #[arg(
+        long = "search-rps",
+        value_name = "RPS",
+        value_parser = parse_search_rps,
+        help = "Global Brave web_search requests-per-second cap shared across all concurrent runs"
+    )]
+    pub(crate) search_rps: Option<f64>,
+    #[arg(
+        long = "no-keyring",
+        help = "Skip OS keyring and encrypted vault credential lookups"
+    )]
+    pub(crate) no_keyring: bool,
+    #[arg(
+        long = "error-format",
+        value_enum,
+        default_value_t = ErrorFormat::Text,
+        value_name = "FMT",
+        help = "Diagnostic format on stderr: text (default) or json"
+    )]
+    pub(crate) error_format: ErrorFormat,
+}
+
+#[derive(Debug, PartialEq, Args)]
+pub(crate) struct McpArgs {
+    #[arg(
+        long,
+        value_name = "URL",
+        value_parser = parse_non_empty_string,
+        help = "Connect directly to an existing MCP HTTP endpoint instead of daemon discovery"
+    )]
+    pub(crate) url: Option<String>,
+    #[arg(
+        long,
+        value_name = "PORT",
+        help = "Preferred daemon port if auto-starting `runvil serve` (default 8190)"
+    )]
+    pub(crate) port: Option<u16>,
+    #[arg(
+        long = "no-autostart",
+        help = "Fail instead of auto-starting a detached `runvil serve` daemon"
+    )]
+    pub(crate) no_autostart: bool,
+    #[arg(
+        long = "idle-timeout",
+        value_name = "SECONDS",
+        value_parser = parse_positive_u64,
+        help = "Idle shutdown seconds passed when auto-starting `runvil serve` (default 1800)"
+    )]
+    pub(crate) idle_timeout: Option<NonZeroU64>,
+    #[arg(
+        long = "search-rps",
+        value_name = "RPS",
+        value_parser = parse_search_rps,
+        help = "Global Brave web_search RPS cap passed when auto-starting `runvil serve`"
+    )]
+    pub(crate) search_rps: Option<f64>,
+    #[arg(
+        long = "no-keyring",
+        help = "Skip OS keyring lookups when auto-starting `runvil serve`"
+    )]
+    pub(crate) no_keyring: bool,
+    #[arg(
+        long = "error-format",
+        value_enum,
+        default_value_t = ErrorFormat::Text,
+        value_name = "FMT",
+        help = "Diagnostic format on stderr: text (default) or json"
+    )]
+    pub(crate) error_format: ErrorFormat,
+}
+
+#[derive(Debug, PartialEq, Args)]
+pub(crate) struct ServiceArgs {
+    #[command(subcommand)]
+    pub(crate) action: ServiceAction,
+    #[arg(
+        long,
+        global = true,
+        value_name = "PORT",
+        help = "Loopback TCP port for `runvil serve` (default 8190)"
+    )]
+    pub(crate) port: Option<u16>,
+    #[arg(
+        long = "search-rps",
+        global = true,
+        value_name = "RPS",
+        value_parser = parse_search_rps,
+        help = "Global Brave web_search RPS cap for the installed background service"
+    )]
+    pub(crate) search_rps: Option<f64>,
+    #[arg(
+        long = "no-keyring",
+        global = true,
+        help = "Configure the service with `--no-keyring`"
+    )]
+    pub(crate) no_keyring: bool,
+    #[arg(long, global = true, help = "Emit JSON status output")]
+    pub(crate) json: bool,
+    #[arg(
+        long = "error-format",
+        global = true,
+        value_enum,
+        default_value_t = ErrorFormat::Text,
+        value_name = "FMT",
+        help = "Diagnostic format on stderr: text (default) or json"
+    )]
+    pub(crate) error_format: ErrorFormat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
+pub(crate) enum ServiceAction {
+    #[command(about = "Register and start `runvil serve` as an OS user logon service")]
+    Install,
+    #[command(about = "Stop the running daemon and remove the OS user logon service")]
+    Uninstall,
+    #[command(about = "Show OS service registration and live daemon health")]
+    Status,
+    #[command(about = "Start `runvil serve` in the background if not already running")]
+    Start,
+    #[command(about = "Gracefully stop the running `runvil serve` daemon")]
+    Stop,
 }
 
 #[derive(Debug, PartialEq, Eq, Args)]
@@ -338,7 +479,7 @@ pub(crate) struct AuthLoginArgs {
 pub(crate) struct DocArgs {
     #[arg(
         value_name = "TOPIC",
-        help = "Help scopes (`index`, `all`, `engine`, `<pack>`, `<vendor>/<pack>`, or `<pack>/<tool>`); omit for index"
+        help = "Help scopes (`index`, `all`, `cli`, `engine`, `<pack>`, `<vendor>/<pack>`, or `<pack>/<tool>`); omit for index"
     )]
     pub(crate) topics: Vec<String>,
     #[arg(
@@ -648,7 +789,7 @@ fn prepare_argv(raw_args: Vec<String>) -> (Vec<String>, ErrorFormat) {
         Some("-h" | "--help" | "help") => None,
         Some(
             sub @ ("run" | "replay" | "step" | "continue" | "runs" | "inspect" | "doc" | "auth"
-            | "login" | "models"),
+            | "login" | "models" | "serve" | "mcp" | "service"),
         ) => Some((sub, 1)),
         _ => Some(("run", 0)),
     };
@@ -742,6 +883,9 @@ fn finish_parse(command: RawCommand) -> Result<ParseOutcome, CliError> {
         RawCommand::Doc(doc) => Ok(ParseOutcome::Doc(doc)),
         RawCommand::Auth(auth) => Ok(ParseOutcome::Auth(auth)),
         RawCommand::Models(models) => Ok(ParseOutcome::Models(models)),
+        RawCommand::Serve(serve) => Ok(ParseOutcome::Serve(serve)),
+        RawCommand::Mcp(mcp) => Ok(ParseOutcome::Mcp(mcp)),
+        RawCommand::Service(service) => Ok(ParseOutcome::Service(service)),
         RawCommand::Login(login) => {
             let action = match login.provider.as_deref() {
                 Some(p) if p.eq_ignore_ascii_case("openrouter") => {
@@ -770,7 +914,7 @@ fn finish_parse(command: RawCommand) -> Result<ParseOutcome, CliError> {
 #[derive(Parser)]
 #[command(
     name = "runvil",
-    about = "Standalone CLI Host for running, checking, recording, replaying, and debugging Runvil .md prompts (use `--help-model` for a model entry card)",
+    about = "Standalone CLI Host and MCP daemon for running, checking, recording, replaying, and debugging Runvil .md prompts (use `--help-model` for a model entry card)",
     disable_version_flag = true
 )]
 struct RawCli {
@@ -795,7 +939,7 @@ enum RawCommand {
     )]
     Inspect(Box<InspectArgs>),
     #[command(
-        about = "Print Markdown language, Pack, and tool documentation (`index`, `all`, `engine`, `<pack>`, `<pack>/<tool>`)"
+        about = "Print Markdown CLI, language, Pack, and tool documentation (`index`, `all`, `cli`, `engine`, `<pack>`, `<pack>/<tool>`)"
     )]
     Doc(Box<DocArgs>),
     #[command(
@@ -810,6 +954,18 @@ enum RawCommand {
         about = "List available provider models or inspect/assign model roles (`default`, `strong`, `small`, `fast`, `creative`)"
     )]
     Models(Box<ModelsArgs>),
+    #[command(
+        about = "Run the single-process localhost Streamable HTTP MCP daemon (shared rate pacers & Brave Search queue)"
+    )]
+    Serve(Box<ServeArgs>),
+    #[command(
+        about = "Lightweight stdio MCP bridge that auto-starts and multiplexes onto `runvil serve`"
+    )]
+    Mcp(Box<McpArgs>),
+    #[command(
+        about = "Install, inspect, start, stop, or remove `runvil serve` as an OS user background service"
+    )]
+    Service(Box<ServiceArgs>),
 }
 
 #[derive(Args)]
@@ -1766,6 +1922,64 @@ mod tests {
                 dump_store: None,
                 at: Some(12),
                 task_id: Some(String::from("0.1")),
+                json: true,
+                error_format: ErrorFormat::Text,
+            }))
+        );
+    }
+
+    #[test]
+    fn parses_serve_mcp_and_service_subcommands() {
+        let serve = parse([
+            "serve",
+            "--port",
+            "8199",
+            "--idle-timeout",
+            "600",
+            "--search-rps",
+            "2.5",
+            "--no-keyring",
+        ])
+        .unwrap();
+        assert_eq!(
+            serve,
+            ParseOutcome::Serve(Box::new(ServeArgs {
+                port: Some(8199),
+                idle_timeout: NonZeroU64::new(600),
+                search_rps: Some(2.5),
+                no_keyring: true,
+                error_format: ErrorFormat::Text,
+            }))
+        );
+
+        let mcp = parse([
+            "mcp",
+            "--url",
+            "http://127.0.0.1:8190/mcp",
+            "--no-autostart",
+        ])
+        .unwrap();
+        assert_eq!(
+            mcp,
+            ParseOutcome::Mcp(Box::new(McpArgs {
+                url: Some(String::from("http://127.0.0.1:8190/mcp")),
+                port: None,
+                no_autostart: true,
+                idle_timeout: None,
+                search_rps: None,
+                no_keyring: false,
+                error_format: ErrorFormat::Text,
+            }))
+        );
+
+        let svc = parse(["service", "status", "--port", "8195", "--json"]).unwrap();
+        assert_eq!(
+            svc,
+            ParseOutcome::Service(Box::new(ServiceArgs {
+                action: ServiceAction::Status,
+                port: Some(8195),
+                search_rps: None,
+                no_keyring: false,
                 json: true,
                 error_format: ErrorFormat::Text,
             }))
