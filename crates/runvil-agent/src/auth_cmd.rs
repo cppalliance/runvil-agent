@@ -1,0 +1,552 @@
+//! Execution of `runvil auth` subcommands, automatic keystore injection into
+//! [`RunRequest`], and interactive browser recovery on missing or expired keys.
+
+use std::fmt::Write as _;
+use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
+use std::process::ExitCode;
+
+use agent_auth::{
+    AuthError, ConsoleOptions, CredentialSource, CredentialStatus, CredentialStore, CustomDialect,
+    ProviderEntry, VerifyOutcome, catalog, find_provider, login_openrouter_pkce, read_secret_line,
+    run_console, verify_credential,
+};
+use agent_host::{CustomProviderSpec, HostFailure, Redactor, RunRequest};
+use runvil::ErrorFact;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::cli::{
+    AuthAddEndpointArgs, AuthArgs, AuthLoginArgs, AuthRemoveArgs, AuthSetArgs, AuthStatusArgs,
+    AuthSubcommand, AuthTestArgs, AuthUiArgs,
+};
+use crate::diagnostics::{Diagnostic, ErrorFormat, ExitKind};
+
+#[derive(Serialize)]
+struct StatusReport {
+    storage_kind: agent_auth::StorageKind,
+    storage_label: &'static str,
+    providers: Vec<CredentialStatus>,
+}
+
+#[derive(Serialize)]
+struct TestRow {
+    id: String,
+    display_name: String,
+    key_env: String,
+    source: CredentialSource,
+    outcome: VerifyOutcome,
+}
+
+pub(crate) async fn execute_auth(
+    args: AuthArgs,
+) -> Result<Option<String>, (Diagnostic, ErrorFormat)> {
+    let default_fmt = args.error_format;
+    match args.action {
+        None => {
+            let ui = AuthUiArgs {
+                focus: args.focus,
+                no_open: args.no_open,
+                error_format: default_fmt,
+            };
+            run_ui(ui).await.map(|()| None)
+        }
+        Some(AuthSubcommand::Ui(ui)) => run_ui(ui).await.map(|()| None),
+        Some(AuthSubcommand::Status(status)) => run_status(&status),
+        Some(AuthSubcommand::Set(set)) => run_set(set).await.map(|()| None),
+        Some(AuthSubcommand::Remove(rm)) => run_remove(&rm).map(|()| None),
+        Some(AuthSubcommand::Test(test)) => run_test(test).await,
+        Some(AuthSubcommand::Login(login)) => run_login(login).await.map(|()| None),
+        Some(AuthSubcommand::AddEndpoint(add)) => run_add_endpoint(&add).map(|()| None),
+    }
+}
+
+pub(crate) fn inject_stored_credentials(
+    request: &mut RunRequest,
+    no_keyring: bool,
+    redactor: &mut Redactor,
+) -> Result<(), Diagnostic> {
+    let store = CredentialStore::open_default();
+    let include_store = !no_keyring && !request.check && !request.model.offline;
+    let resolved = store.resolve_for_run(include_store).map_err(|err| {
+        Diagnostic::new(
+            ExitKind::Gateway,
+            "auth.store_error",
+            err.to_string(),
+            "Failed to read credentials from local store.",
+            "Run `runvil auth status` to inspect your credential store or pass `--no-keyring`.",
+        )
+    })?;
+
+    for (id, url) in resolved.provider_urls {
+        request.model.provider_urls.entry(id).or_insert(url);
+    }
+    request.model.extra_providers = resolved
+        .extra_endpoints
+        .into_iter()
+        .map(|ep| CustomProviderSpec {
+            id: ep.id,
+            dialect: String::from(ep.dialect),
+            base_url: ep.base_url,
+            key_env: ep.key_env,
+        })
+        .collect();
+
+    if !include_store {
+        return Ok(());
+    }
+
+    for (env_name, secret) in resolved.provider_keys {
+        redactor.add_secret(&secret);
+        request
+            .model
+            .provider_keys
+            .entry(env_name)
+            .or_insert(secret);
+    }
+    if request.model.brave_key.is_none()
+        && let Some(brave) = resolved.brave_key
+    {
+        redactor.add_secret(&brave);
+        request.model.brave_key = Some(brave);
+    }
+    let has_explicit_gateway_url = request
+        .model
+        .gateway_url
+        .as_deref()
+        .is_some_and(|v| !v.is_empty())
+        || std::env::var("RUNVIL_GATEWAY_URL").is_ok_and(|v| !v.is_empty());
+    if has_explicit_gateway_url
+        && request.model.gateway_key.is_none()
+        && let Some(gw_key) = resolved.gateway_key
+    {
+        redactor.add_secret(&gw_key);
+        request.model.gateway_key = Some(gw_key);
+    }
+    Ok(())
+}
+
+/// Checks if `failure` is a missing or HTTP-rejected direct provider key in an
+/// interactive terminal session and offers to pop open the `runvil auth`
+/// browser console pre-focused on that provider. Returns `Some(provider_id)`
+/// when the user configured a key and the caller should retry once.
+pub(crate) async fn maybe_recover_interactively(
+    failure: &HostFailure,
+    no_keyring: bool,
+    error_format: ErrorFormat,
+) -> Option<String> {
+    if no_keyring
+        || error_format != ErrorFormat::Text
+        || !io::stdin().is_terminal()
+        || !io::stderr().is_terminal()
+    {
+        return None;
+    }
+    let err = failure.error()?;
+    let reason = err.facts.get(&ErrorFact::Reason).and_then(Value::as_str)?;
+    if !matches!(reason, "provider_auth" | "provider_rejected_key") {
+        return None;
+    }
+    let key_env = err.facts.get(&ErrorFact::Name).and_then(Value::as_str)?;
+    let store = CredentialStore::open_default();
+    let (entry, _) = store.lookup_provider(key_env).ok()?;
+
+    if reason == "provider_rejected_key" {
+        eprintln!(
+            "credential rejected: {} ({}) returned HTTP 401/403.",
+            entry.display_name, entry.key_env
+        );
+    } else {
+        eprintln!(
+            "credential missing: {} requires `{}`.",
+            entry.display_name, entry.key_env
+        );
+    }
+    eprint!(
+        "Open Runvil Credentials Console in your browser to configure {} now? [Y/n] ",
+        entry.display_name
+    );
+    let _ = io::stderr().flush();
+
+    let mut reply = String::new();
+    if io::stdin().lock().read_line(&mut reply).is_err() {
+        return None;
+    }
+    let trimmed = reply.trim();
+    if !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("y")
+        && !trimmed.eq_ignore_ascii_case("yes")
+    {
+        return None;
+    }
+
+    let opts = ConsoleOptions {
+        focus: Some(entry.id.clone()),
+        open_browser: true,
+        ..ConsoleOptions::default()
+    };
+    if run_console(store.clone(), opts).await.is_err() {
+        return None;
+    }
+    let has_key = store.resolve_entry(&entry).ok().flatten().is_some();
+    has_key.then_some(entry.id)
+}
+
+async fn run_ui(args: AuthUiArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
+    let store = CredentialStore::open_default();
+    let options = ConsoleOptions {
+        focus: args.focus,
+        open_browser: !args.no_open,
+        ..ConsoleOptions::default()
+    };
+    run_console(store, options)
+        .await
+        .map_err(|err| (map_auth_error(&err), args.error_format))
+}
+
+fn run_status(args: &AuthStatusArgs) -> Result<Option<String>, (Diagnostic, ErrorFormat)> {
+    let store = CredentialStore::open_default();
+    let providers = store
+        .list_status()
+        .map_err(|err| (map_auth_error(&err), args.error_format))?;
+    if args.json {
+        let payload = StatusReport {
+            storage_kind: store.storage_kind(),
+            storage_label: store.storage_kind().label(),
+            providers,
+        };
+        let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| String::from("{}"));
+        return Ok(Some(format!("{text}\n")));
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "keystore: {}", store.storage_kind().label());
+    let _ = writeln!(
+        out,
+        "{:<12} {:<18} {:<24} {:<10} HINT",
+        "ID", "PROVIDER", "ENV VAR", "SOURCE"
+    );
+    for row in &providers {
+        let src = match row.source {
+            CredentialSource::Env => "env",
+            CredentialSource::Keyring => "keyring",
+            CredentialSource::Vault => "vault",
+            CredentialSource::Memory => "memory",
+            CredentialSource::Unset => "unset",
+        };
+        let hint = row.hint.as_deref().unwrap_or("-");
+        let _ = writeln!(
+            out,
+            "{:<12} {:<18} {:<24} {:<10} {hint}",
+            row.id, row.display_name, row.key_env, src
+        );
+    }
+    Ok(Some(out))
+}
+
+async fn run_set(args: AuthSetArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
+    let store = CredentialStore::open_default();
+    let (entry, _) = store
+        .lookup_provider(&args.provider)
+        .map_err(|err| (map_auth_error(&err), args.error_format))?;
+    let from_stdin = args.stdin || !io::stdin().is_terminal();
+    let prompt = format!(
+        "Paste {} ({}) [input hidden]: ",
+        entry.display_name, entry.key_env
+    );
+    let raw = read_secret_line(&prompt, from_stdin)
+        .map_err(|err| (map_auth_error(&err), args.error_format))?;
+
+    if let Some(ref custom_url) = args.url {
+        store
+            .set_base_url(&entry.id, Some(custom_url))
+            .map_err(|err| (map_auth_error(&err), args.error_format))?;
+    }
+
+    if args.verify {
+        let effective_url = store.effective_base_url(&entry).ok();
+        let outcome = verify_credential(&entry, &raw, effective_url.as_deref())
+            .await
+            .map_err(|err| (map_auth_error(&err), args.error_format))?;
+        if !outcome.is_valid() {
+            return Err((
+                Diagnostic::new(
+                    ExitKind::Gateway,
+                    "provider.auth_failed",
+                    verify_message(&outcome),
+                    "The model backend did not accept the credentials.",
+                    format!(
+                        "Generate a fresh key at {} and retry `runvil auth set {}`.",
+                        entry.console_url, entry.id
+                    ),
+                ),
+                args.error_format,
+            ));
+        }
+    }
+
+    let backend = store
+        .set(&entry.id, &raw)
+        .map_err(|err| (map_auth_error(&err), args.error_format))?;
+    eprintln!(
+        "saved: {} ({}) stored in {}",
+        entry.display_name,
+        entry.key_env,
+        backend.label()
+    );
+    Ok(())
+}
+
+fn run_remove(args: &AuthRemoveArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
+    let store = CredentialStore::open_default();
+    let (entry, is_custom) = store
+        .lookup_provider(&args.provider)
+        .map_err(|err| (map_auth_error(&err), args.error_format))?;
+    let removed = store
+        .remove(&entry.id)
+        .map_err(|err| (map_auth_error(&err), args.error_format))?;
+    if removed {
+        if is_custom {
+            eprintln!(
+                "removed: custom endpoint `{}` ({})",
+                entry.id, entry.key_env
+            );
+        } else {
+            eprintln!("removed: {} ({})", entry.display_name, entry.key_env);
+        }
+    } else {
+        eprintln!(
+            "unchanged: no stored key found for {} ({})",
+            entry.display_name, entry.key_env
+        );
+    }
+    Ok(())
+}
+
+fn run_add_endpoint(args: &AuthAddEndpointArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
+    let dialect = match args.dialect.trim().to_ascii_lowercase().as_str() {
+        "openai" => CustomDialect::Openai,
+        "anthropic" => CustomDialect::Anthropic,
+        "gemini" => CustomDialect::Gemini,
+        other => {
+            return Err((
+                Diagnostic::new(
+                    ExitKind::UsageOrCheck,
+                    "auth.invalid_input",
+                    format!("unsupported custom endpoint dialect `{other}`"),
+                    "Dialect must be openai, anthropic, or gemini.",
+                    "Pass `--dialect openai`, `--dialect anthropic`, or `--dialect gemini`.",
+                ),
+                args.error_format,
+            ));
+        }
+    };
+    let secret = if args.stdin {
+        Some(read_secret_line("", true).map_err(|err| (map_auth_error(&err), args.error_format))?)
+    } else {
+        None
+    };
+    let store = CredentialStore::open_default();
+    let entry = store
+        .upsert_custom_endpoint(
+            &args.id,
+            args.name.as_deref().unwrap_or(""),
+            &args.url,
+            dialect,
+            secret.as_deref(),
+        )
+        .map_err(|err| (map_auth_error(&err), args.error_format))?;
+    eprintln!(
+        "saved: custom endpoint `{}` -> {} (use `--model {}/<model>`)",
+        entry.id, entry.base_url, entry.id
+    );
+    Ok(())
+}
+
+async fn run_test(args: AuthTestArgs) -> Result<Option<String>, (Diagnostic, ErrorFormat)> {
+    let store = CredentialStore::open_default();
+    let targets: Vec<ProviderEntry> = if let Some(query) = args.provider.as_deref() {
+        let (entry, _) = store
+            .lookup_provider(query)
+            .map_err(|err| (map_auth_error(&err), args.error_format))?;
+        vec![entry]
+    } else {
+        let statuses = store
+            .list_status()
+            .map_err(|err| (map_auth_error(&err), args.error_format))?;
+        let mut all = Vec::with_capacity(statuses.len());
+        for row in statuses {
+            if let Ok((entry, _)) = store.lookup_provider(&row.id) {
+                all.push(entry);
+            }
+        }
+        all
+    };
+
+    let mut rows = Vec::new();
+    let mut any_invalid = false;
+    for entry in &targets {
+        let resolved = store
+            .resolve_entry(entry)
+            .map_err(|err| (map_auth_error(&err), args.error_format))?;
+        let Some((secret, source)) = resolved else {
+            if args.provider.is_some() {
+                return Err((
+                    Diagnostic::new(
+                        ExitKind::Gateway,
+                        "provider.auth_failed",
+                        format!(
+                            "{} (`{}`) is not configured",
+                            entry.display_name, entry.key_env
+                        ),
+                        "The model backend credentials are not configured.",
+                        format!(
+                            "Run `runvil login {}` or `runvil auth set {}` first.",
+                            entry.id, entry.id
+                        ),
+                    ),
+                    args.error_format,
+                ));
+            }
+            continue;
+        };
+        let effective_url = store.effective_base_url(entry).ok();
+        let outcome = verify_credential(entry, &secret, effective_url.as_deref())
+            .await
+            .map_err(|err| (map_auth_error(&err), args.error_format))?;
+        if !outcome.is_valid() {
+            any_invalid = true;
+        }
+        rows.push(TestRow {
+            id: entry.id.clone(),
+            display_name: entry.display_name.clone(),
+            key_env: entry.key_env.clone(),
+            source,
+            outcome,
+        });
+    }
+
+    let rendered = if args.json {
+        let json = serde_json::to_string_pretty(&rows).unwrap_or_else(|_| String::from("[]"));
+        format!("{json}\n")
+    } else if rows.is_empty() {
+        String::from("no configured credentials found (run `runvil auth` to add keys)\n")
+    } else {
+        let mut out = String::new();
+        for row in &rows {
+            let tag = if row.outcome.is_valid() { "ok" } else { "FAIL" };
+            let _ = writeln!(
+                out,
+                "[{tag:<4}] {:<16} ({}) - {}",
+                row.display_name,
+                row.key_env,
+                verify_message(&row.outcome)
+            );
+        }
+        out
+    };
+
+    if any_invalid && !args.json {
+        eprint!("{rendered}");
+        return Err((
+            Diagnostic::new(
+                ExitKind::Gateway,
+                "provider.auth_failed",
+                "one or more configured API keys failed verification",
+                "The model backend did not accept the credentials.",
+                "Run `runvil auth` to replace rejected credentials.",
+            ),
+            args.error_format,
+        ));
+    }
+    Ok(Some(rendered))
+}
+
+async fn run_login(args: AuthLoginArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
+    let entry =
+        find_provider(&args.provider).map_err(|err| (map_auth_error(&err), args.error_format))?;
+    if entry.id != "openrouter" {
+        return Err((
+            Diagnostic::new(
+                ExitKind::UsageOrCheck,
+                "auth.oauth_unsupported",
+                format!(
+                    "`{}` uses dashboard API keys rather than browser OAuth PKCE",
+                    entry.display_name
+                ),
+                "This provider requires an API key created in its web console.",
+                format!(
+                    "Run `runvil auth --focus {}` (opens {} in one click) or `runvil auth set {}`.",
+                    entry.id, entry.console_url, entry.id
+                ),
+            ),
+            args.error_format,
+        ));
+    }
+    let store = CredentialStore::open_default();
+    let kind = login_openrouter_pkce(&store, !args.no_open, None, None)
+        .await
+        .map_err(|err| (map_auth_error(&err), args.error_format))?;
+    eprintln!(
+        "saved: OpenRouter (OPENROUTER_API_KEY) minted and stored in {}",
+        kind.label()
+    );
+    Ok(())
+}
+
+fn verify_message(outcome: &VerifyOutcome) -> String {
+    match outcome {
+        VerifyOutcome::Valid { message }
+        | VerifyOutcome::ValidRateLimited { message }
+        | VerifyOutcome::InvalidCredentials { message, .. }
+        | VerifyOutcome::Unreachable { message } => message.clone(),
+    }
+}
+
+pub(crate) fn map_auth_error(error: &AuthError) -> Diagnostic {
+    let valid_ids: Vec<&str> = catalog().iter().map(|e| e.id.as_str()).collect();
+    match error {
+        AuthError::UnknownProvider(name) => Diagnostic::new(
+            ExitKind::UsageOrCheck,
+            "auth.unknown_provider",
+            error.to_string(),
+            "Unknown credential provider identifier.",
+            format!(
+                "Pass one of the supported providers ({}) instead of `{name}`.",
+                valid_ids.join(", ")
+            ),
+        ),
+        AuthError::InvalidSecret(_) | AuthError::InvalidUrl(_) => Diagnostic::new(
+            ExitKind::UsageOrCheck,
+            "auth.invalid_input",
+            error.to_string(),
+            "Invalid credential value or URL.",
+            "Paste a non-empty single-line API key without control characters.",
+        ),
+        AuthError::OAuth(_)
+        | AuthError::Keyring(_)
+        | AuthError::VaultDamaged(_)
+        | AuthError::VaultKeyDamaged(_) => Diagnostic::new(
+            ExitKind::Gateway,
+            "auth.store_error",
+            error.to_string(),
+            "Credential storage or OAuth exchange failed.",
+            "Run `runvil auth status` to inspect your credential store.",
+        ),
+        _ => Diagnostic::new(
+            ExitKind::Runtime,
+            "auth.io_error",
+            error.to_string(),
+            "Local credential I/O failed.",
+            "Check terminal/socket permissions and retry.",
+        ),
+    }
+}
+
+pub(crate) fn render_auth_failure(
+    diag: &Diagnostic,
+    error_format: ErrorFormat,
+    redactor: &Redactor,
+) -> ExitCode {
+    eprintln!("{}", diag.render(error_format, redactor));
+    ExitCode::from(diag.exit_kind())
+}

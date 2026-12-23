@@ -1,0 +1,42 @@
+[package]
+name = "agent-auth"
+description = "Cross-platform credential storage, provider catalog, OAuth PKCE, live key verification, and local browser console for Runvil"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+aws-lc-rs.workspace = true
+base64.workspace = true
+httparse.workspace = true
+keyring-core.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rpassword.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+url.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store.workspace = true
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus-secret-service-keyring-store.workspace = true
+
+[dev-dependencies]
+harness-client.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

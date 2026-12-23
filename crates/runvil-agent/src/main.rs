@@ -7,6 +7,7 @@
 //! - Final prompt text goes to `stdout`; diagnostics, warnings, and run
 //!   summaries go to `stderr` after secret redaction.
 
+mod auth_cmd;
 mod cli;
 mod diagnostics;
 mod inspect;
@@ -16,7 +17,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use agent_host::{HostFailure, PluginOptions, Redactor, RunOutcome};
+use agent_host::{HostFailure, PluginOptions, Redactor, RunOutcome, RunRequest};
 use runvil::ErrorCode;
 
 use crate::cli::ParseOutcome;
@@ -27,6 +28,7 @@ const MODEL_WORKFLOW_CARD: &str = "\
 
 Core commands:
 - Static check (offline, instant): `runvil <PROMPT_FILE> --check --error-format json`
+- Manage API keys / launch browser console: `runvil login` (or `runvil auth status`, `runvil auth set <provider>`, `runvil auth add-endpoint <id> --url <url>`)
 - Run with journal + breakpoint: `runvil <PROMPT_FILE> --journal .runvil/journal.db --stop-after <Section> --dump-store ./snap`
 - Inspect recorded run: `runvil inspect <RUN_ID> --effects --events --json`
 - Replay earlier stages from SQLite: `runvil replay <RUN_ID> --until-before <Section>`
@@ -68,6 +70,14 @@ async fn main() -> ExitCode {
                 Err(failure) => finish_run(Err(failure), args.error_format),
             }
         }
+        ParseOutcome::Auth(args) => {
+            let redactor = Redactor::from_env(None, None);
+            match auth_cmd::execute_auth(*args).await {
+                Ok(Some(text)) => emit_stdout(&text, ErrorFormat::Text),
+                Ok(None) => ExitCode::SUCCESS,
+                Err((diag, fmt)) => auth_cmd::render_auth_failure(&diag, fmt, &redactor),
+            }
+        }
         ParseOutcome::Runs(args) => {
             let redactor = Redactor::from_env(None, None);
             match inspect::run_list(&args, &redactor).await {
@@ -84,8 +94,51 @@ async fn main() -> ExitCode {
         }
         ParseOutcome::Run {
             request,
+            no_keyring,
             error_format,
-        } => finish_run(agent_host::execute(*request).await, error_format),
+        } => run_with_credentials(*request, no_keyring, error_format).await,
+    }
+}
+
+async fn run_with_credentials(
+    mut request: RunRequest,
+    no_keyring: bool,
+    error_format: ErrorFormat,
+) -> ExitCode {
+    let mut redactor = Redactor::from_env(
+        request.model.gateway_key.as_deref(),
+        request.model.brave_key.as_deref(),
+    );
+    if let Err(diag) = auth_cmd::inject_stored_credentials(&mut request, no_keyring, &mut redactor)
+    {
+        return render_error(&diag, error_format, &redactor);
+    }
+
+    let retry_template = (!no_keyring && request.input != Some(agent_host::InputSource::Stdin))
+        .then(|| request.clone());
+
+    match agent_host::execute(request).await {
+        Ok(outcome) => finish_run(Ok(outcome), error_format),
+        Err(failure) => {
+            if let Some(mut retry_req) = retry_template
+                && auth_cmd::maybe_recover_interactively(&failure, no_keyring, error_format)
+                    .await
+                    .is_some()
+            {
+                retry_req.model.provider_keys.clear();
+                let mut retry_redactor = Redactor::from_env(
+                    retry_req.model.gateway_key.as_deref(),
+                    retry_req.model.brave_key.as_deref(),
+                );
+                if let Err(diag) =
+                    auth_cmd::inject_stored_credentials(&mut retry_req, false, &mut retry_redactor)
+                {
+                    return render_error(&diag, error_format, &retry_redactor);
+                }
+                return finish_run(agent_host::execute(retry_req).await, error_format);
+            }
+            finish_run(Err(failure), error_format)
+        }
     }
 }
 

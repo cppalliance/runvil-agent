@@ -21,12 +21,256 @@ pub(crate) enum ParseOutcome {
     Help(String),
     HelpModel,
     Doc(Box<DocArgs>),
+    Auth(Box<AuthArgs>),
     Run {
         request: Box<RunRequest>,
+        no_keyring: bool,
         error_format: ErrorFormat,
     },
     Runs(RunsArgs),
     Inspect(Box<InspectArgs>),
+}
+
+#[derive(Debug, PartialEq, Eq, Args)]
+pub(crate) struct AuthArgs {
+    #[command(subcommand)]
+    pub(crate) action: Option<AuthSubcommand>,
+    #[arg(
+        long,
+        value_name = "PROVIDER",
+        value_parser = parse_non_empty_string,
+        help = "Scroll and focus a specific provider card when opening the console"
+    )]
+    pub(crate) focus: Option<String>,
+    #[arg(
+        long = "no-open",
+        help = "Start the console without launching a browser window"
+    )]
+    pub(crate) no_open: bool,
+    #[arg(
+        long = "error-format",
+        value_enum,
+        default_value_t = ErrorFormat::Text,
+        value_name = "FMT",
+        help = "Diagnostic format on stderr: text (default) or json"
+    )]
+    pub(crate) error_format: ErrorFormat,
+}
+
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+pub(crate) enum AuthSubcommand {
+    #[command(about = "Launch the local Runvil Credentials browser console (default)")]
+    Ui(AuthUiArgs),
+    #[command(about = "List configured status and masked hints for all providers")]
+    Status(AuthStatusArgs),
+    #[command(about = "Store or replace an API key in the OS keyring / encrypted vault")]
+    Set(AuthSetArgs),
+    #[command(about = "Delete a stored API key from the OS keyring / encrypted vault")]
+    Remove(AuthRemoveArgs),
+    #[command(about = "Run a live HTTP verification probe for one or all configured keys")]
+    Test(AuthTestArgs),
+    #[command(about = "Mint and store an API key via 1-click browser OAuth PKCE (`openrouter`)")]
+    Login(AuthLoginArgs),
+    #[command(
+        about = "Register or update a custom inference endpoint (RunPod, Unsloth, vLLM, etc.)"
+    )]
+    AddEndpoint(AuthAddEndpointArgs),
+}
+
+#[derive(Debug, PartialEq, Eq, Args)]
+pub(crate) struct TopLoginArgs {
+    #[arg(
+        value_name = "PROVIDER",
+        value_parser = parse_non_empty_string,
+        help = "Optional provider to focus (`gemini`, `unsloth`, `runpod`) or mint via PKCE (`openrouter`)"
+    )]
+    pub(crate) provider: Option<String>,
+    #[arg(
+        long = "no-open",
+        help = "Start console or PKCE flow without launching a browser window"
+    )]
+    pub(crate) no_open: bool,
+    #[arg(
+        long = "error-format",
+        value_enum,
+        default_value_t = ErrorFormat::Text,
+        value_name = "FMT",
+        help = "Diagnostic format on stderr: text (default) or json"
+    )]
+    pub(crate) error_format: ErrorFormat,
+}
+
+#[derive(Debug, PartialEq, Eq, Args)]
+pub(crate) struct AuthAddEndpointArgs {
+    #[arg(
+        value_name = "ID",
+        value_parser = parse_non_empty_string,
+        help = "Endpoint prefix used in `--model <ID>/<MODEL>` (for example `runpod-qwen`)"
+    )]
+    pub(crate) id: String,
+    #[arg(
+        long = "url",
+        value_name = "URL",
+        value_parser = parse_non_empty_string,
+        help = "HTTP(S) API root URL (for example `https://api.runpod.ai/v2/abc123/openai/v1`)"
+    )]
+    pub(crate) url: String,
+    #[arg(
+        long = "name",
+        value_name = "TITLE",
+        value_parser = parse_non_empty_string,
+        help = "Optional display title in `runvil login` / `runvil auth status`"
+    )]
+    pub(crate) name: Option<String>,
+    #[arg(
+        long,
+        default_value = "openai",
+        value_parser = parse_non_empty_string,
+        help = "Wire dialect: `openai` (default), `anthropic`, or `gemini`"
+    )]
+    pub(crate) dialect: String,
+    #[arg(long, help = "Read optional API key from stdin and store in keyring")]
+    pub(crate) stdin: bool,
+    #[arg(
+        long = "error-format",
+        value_enum,
+        default_value_t = ErrorFormat::Text,
+        value_name = "FMT",
+        help = "Diagnostic format on stderr: text (default) or json"
+    )]
+    pub(crate) error_format: ErrorFormat,
+}
+
+#[derive(Debug, PartialEq, Eq, Args)]
+pub(crate) struct AuthUiArgs {
+    #[arg(
+        long,
+        value_name = "PROVIDER",
+        value_parser = parse_non_empty_string,
+        help = "Scroll and focus a specific provider card when opening the console"
+    )]
+    pub(crate) focus: Option<String>,
+    #[arg(
+        long = "no-open",
+        help = "Start the console without launching a browser window"
+    )]
+    pub(crate) no_open: bool,
+    #[arg(
+        long = "error-format",
+        value_enum,
+        default_value_t = ErrorFormat::Text,
+        value_name = "FMT",
+        help = "Diagnostic format on stderr: text (default) or json"
+    )]
+    pub(crate) error_format: ErrorFormat,
+}
+
+#[derive(Debug, PartialEq, Eq, Args)]
+pub(crate) struct AuthStatusArgs {
+    #[arg(long, help = "Emit JSON status array")]
+    pub(crate) json: bool,
+    #[arg(
+        long = "error-format",
+        value_enum,
+        default_value_t = ErrorFormat::Text,
+        value_name = "FMT",
+        help = "Diagnostic format on stderr: text (default) or json"
+    )]
+    pub(crate) error_format: ErrorFormat,
+}
+
+#[derive(Debug, PartialEq, Eq, Args)]
+pub(crate) struct AuthSetArgs {
+    #[arg(
+        value_name = "PROVIDER",
+        value_parser = parse_non_empty_string,
+        help = "Provider id or env var name (for example `gemini`, `openrouter`, `brave`, or `GEMINI_API_KEY`)"
+    )]
+    pub(crate) provider: String,
+    #[arg(
+        long = "url",
+        value_name = "URL",
+        value_parser = parse_non_empty_string,
+        help = "Optional custom Base URL to save alongside the key"
+    )]
+    pub(crate) url: Option<String>,
+    #[arg(long, help = "Read the API key from stdin instead of masked TTY input")]
+    pub(crate) stdin: bool,
+    #[arg(
+        long,
+        help = "Probe the upstream API endpoint to verify the key before saving"
+    )]
+    pub(crate) verify: bool,
+    #[arg(
+        long = "error-format",
+        value_enum,
+        default_value_t = ErrorFormat::Text,
+        value_name = "FMT",
+        help = "Diagnostic format on stderr: text (default) or json"
+    )]
+    pub(crate) error_format: ErrorFormat,
+}
+
+#[derive(Debug, PartialEq, Eq, Args)]
+pub(crate) struct AuthRemoveArgs {
+    #[arg(
+        value_name = "PROVIDER",
+        value_parser = parse_non_empty_string,
+        help = "Provider id or env var name to delete from stored credentials"
+    )]
+    pub(crate) provider: String,
+    #[arg(
+        long = "error-format",
+        value_enum,
+        default_value_t = ErrorFormat::Text,
+        value_name = "FMT",
+        help = "Diagnostic format on stderr: text (default) or json"
+    )]
+    pub(crate) error_format: ErrorFormat,
+}
+
+#[derive(Debug, PartialEq, Eq, Args)]
+pub(crate) struct AuthTestArgs {
+    #[arg(
+        value_name = "PROVIDER",
+        value_parser = parse_non_empty_string,
+        help = "Optional provider id to verify; omit to verify all configured credentials"
+    )]
+    pub(crate) provider: Option<String>,
+    #[arg(long, help = "Emit JSON verification report")]
+    pub(crate) json: bool,
+    #[arg(
+        long = "error-format",
+        value_enum,
+        default_value_t = ErrorFormat::Text,
+        value_name = "FMT",
+        help = "Diagnostic format on stderr: text (default) or json"
+    )]
+    pub(crate) error_format: ErrorFormat,
+}
+
+#[derive(Debug, PartialEq, Eq, Args)]
+pub(crate) struct AuthLoginArgs {
+    #[arg(
+        value_name = "PROVIDER",
+        default_value = "openrouter",
+        value_parser = parse_non_empty_string,
+        help = "OAuth PKCE provider (`openrouter`)"
+    )]
+    pub(crate) provider: String,
+    #[arg(
+        long = "no-open",
+        help = "Print the authorization URL without opening a browser"
+    )]
+    pub(crate) no_open: bool,
+    #[arg(
+        long = "error-format",
+        value_enum,
+        default_value_t = ErrorFormat::Text,
+        value_name = "FMT",
+        help = "Diagnostic format on stderr: text (default) or json"
+    )]
+    pub(crate) error_format: ErrorFormat,
 }
 
 #[derive(Debug, PartialEq, Eq, Args)]
@@ -99,6 +343,7 @@ pub(crate) struct CommonRunArgs {
     pub(crate) no_system_plugins: bool,
     pub(crate) no_default_plugins: bool,
     pub(crate) offline: bool,
+    pub(crate) no_keyring: bool,
     pub(crate) trace: Option<TraceTarget>,
     pub(crate) workdir: Option<PathBuf>,
     pub(crate) gateway_url: Option<String>,
@@ -119,8 +364,9 @@ impl CommonRunArgs {
         prompt: Option<PathBuf>,
         check: bool,
         replay: Option<ReplaySpec>,
-    ) -> (RunRequest, ErrorFormat) {
+    ) -> (RunRequest, bool, ErrorFormat) {
         let error_format = self.error_format;
+        let no_keyring = self.no_keyring;
         let req = RunRequest {
             prompt,
             check,
@@ -144,6 +390,9 @@ impl CommonRunArgs {
                 gateway_key: self.gateway_key,
                 brave_key: self.brave_key,
                 search_rps: self.search_rps,
+                provider_keys: std::collections::BTreeMap::new(),
+                provider_urls: std::collections::BTreeMap::new(),
+                extra_providers: Vec::new(),
             },
             journal: JournalOptions {
                 journal: self.journal,
@@ -152,7 +401,7 @@ impl CommonRunArgs {
                 replay,
             },
         };
-        (req, error_format)
+        (req, no_keyring, error_format)
     }
 }
 
@@ -326,9 +575,10 @@ where
 fn prepare_argv(raw_args: Vec<String>) -> (Vec<String>, ErrorFormat) {
     let sub_name = match raw_args.first().map(String::as_str) {
         Some("-h" | "--help" | "help") => None,
-        Some(sub @ ("run" | "replay" | "step" | "continue" | "runs" | "inspect" | "doc")) => {
-            Some((sub, 1))
-        }
+        Some(
+            sub @ ("run" | "replay" | "step" | "continue" | "runs" | "inspect" | "doc" | "auth"
+            | "login"),
+        ) => Some((sub, 1)),
         _ => Some(("run", 0)),
     };
 
@@ -373,9 +623,11 @@ fn finish_parse(command: RawCommand) -> Result<ParseOutcome, CliError> {
                     error_format: common.error_format,
                 });
             };
-            let (req, error_format) = common.into_request(Some(prompt), raw.check, None);
+            let (req, no_keyring, error_format) =
+                common.into_request(Some(prompt), raw.check, None);
             Ok(ParseOutcome::Run {
                 request: Box::new(req),
+                no_keyring,
                 error_format,
             })
         }
@@ -384,12 +636,13 @@ fn finish_parse(command: RawCommand) -> Result<ParseOutcome, CliError> {
                 parent_run_id: raw.run_id,
                 fork_point: raw.cutoff.into_fork_point(),
             };
-            let (req, error_format) =
+            let (req, no_keyring, error_format) =
                 raw.common
                     .into_common()
                     .into_request(raw.prompt.into_path(), false, Some(spec));
             Ok(ParseOutcome::Run {
                 request: Box::new(req),
+                no_keyring,
                 error_format,
             })
         }
@@ -405,16 +658,40 @@ fn finish_parse(command: RawCommand) -> Result<ParseOutcome, CliError> {
                 parent_run_id: raw.replay.run_id,
                 fork_point: raw.replay.cutoff.into_fork_point(),
             };
-            let (req, error_format) =
+            let (req, no_keyring, error_format) =
                 common.into_request(raw.replay.prompt.into_path(), false, Some(spec));
             Ok(ParseOutcome::Run {
                 request: Box::new(req),
+                no_keyring,
                 error_format,
             })
         }
         RawCommand::Runs(runs) => Ok(ParseOutcome::Runs(runs)),
         RawCommand::Inspect(inspect) => Ok(ParseOutcome::Inspect(inspect)),
         RawCommand::Doc(doc) => Ok(ParseOutcome::Doc(doc)),
+        RawCommand::Auth(auth) => Ok(ParseOutcome::Auth(auth)),
+        RawCommand::Login(login) => {
+            let action = match login.provider.as_deref() {
+                Some(p) if p.eq_ignore_ascii_case("openrouter") => {
+                    Some(AuthSubcommand::Login(AuthLoginArgs {
+                        provider: String::from("openrouter"),
+                        no_open: login.no_open,
+                        error_format: login.error_format,
+                    }))
+                }
+                _ => Some(AuthSubcommand::Ui(AuthUiArgs {
+                    focus: login.provider,
+                    no_open: login.no_open,
+                    error_format: login.error_format,
+                })),
+            };
+            Ok(ParseOutcome::Auth(Box::new(AuthArgs {
+                action,
+                focus: None,
+                no_open: login.no_open,
+                error_format: login.error_format,
+            })))
+        }
     }
 }
 
@@ -449,6 +726,14 @@ enum RawCommand {
         about = "Print Markdown language, Pack, and tool documentation (`index`, `all`, `engine`, `<pack>`, `<pack>/<tool>`)"
     )]
     Doc(Box<DocArgs>),
+    #[command(
+        about = "Manage API keys in the OS keyring / encrypted vault or launch the local browser console"
+    )]
+    Auth(Box<AuthArgs>),
+    #[command(
+        about = "Open the Runvil Credentials browser console (or mint an OpenRouter key via PKCE)"
+    )]
+    Login(Box<TopLoginArgs>),
 }
 
 #[derive(Args)]
@@ -587,6 +872,11 @@ struct RawCommonRunArgs {
     #[arg(long, help = "Run prompt with OfflineBroker (zero LLM calls)")]
     offline: bool,
     #[arg(
+        long = "no-keyring",
+        help = "Skip OS keyring and encrypted vault credential lookups for this run"
+    )]
+    no_keyring: bool,
+    #[arg(
         long,
         value_name = "PATH",
         num_args = 0..=1,
@@ -692,6 +982,7 @@ impl RawCommonRunArgs {
             no_system_plugins: self.no_system_plugins,
             no_default_plugins: self.no_default_plugins,
             offline: self.offline,
+            no_keyring: self.no_keyring,
             trace: self.trace,
             workdir: self.workdir,
             gateway_url: self.gateway_url,
@@ -1147,9 +1438,13 @@ mod tests {
                         gateway_key: Some(String::from("secret")),
                         brave_key: Some(String::from("brave-secret")),
                         search_rps: Some(2.5),
+                        provider_keys: std::collections::BTreeMap::new(),
+                        provider_urls: std::collections::BTreeMap::new(),
+                        extra_providers: Vec::new(),
                     },
                     journal: JournalOptions::default(),
                 }),
+                no_keyring: false,
                 error_format: ErrorFormat::Json,
             }
         );

@@ -46,6 +46,28 @@ fn check_crate_rules(
 ) {
     let all_deps = krate.deps.iter().chain(&krate.dev_deps);
     match krate.package.as_str() {
+        "agent-auth" => {
+            for dep in all_deps {
+                if dep == "clap" {
+                    violations.push(format!(
+                        "{}: agent-auth must not depend on `clap`",
+                        krate.dir.display()
+                    ));
+                }
+                if all_crates.iter().any(|other| &other.package == dep) {
+                    violations.push(format!(
+                        "{}: agent-auth must depend on zero workspace crates, found `{dep}`",
+                        krate.dir.display()
+                    ));
+                }
+                if dep.ends_with("-plugin") || dep == "runvil-plugin-sdk" {
+                    violations.push(format!(
+                        "{}: `agent-auth` must not depend on plugin crate `{dep}`",
+                        krate.dir.display()
+                    ));
+                }
+            }
+        }
         "agent-host" => {
             for dep in all_deps {
                 if dep == "clap" {

@@ -19,11 +19,14 @@ runvil step <RUN_ID> [PROMPT_FILE] [--effect] [OPTIONS]
 runvil continue <RUN_ID> [PROMPT_FILE] [OPTIONS]
 runvil runs [--journal <PATH>] [--json]
 runvil inspect <RUN_ID> [INSPECT_OPTIONS]
+runvil login [PROVIDER] [--no-open]
+runvil auth [ui | status | set | remove | test | login | add-endpoint] [AUTH_OPTIONS]
 runvil --help-model
 runvil doc [TOPIC...] [PLUGIN_OPTIONS]
 ```
 
 - `run` is optional; bare `runvil <PROMPT_FILE> [OPTIONS]` is identical to `runvil run <PROMPT_FILE> [OPTIONS]`.
+- `login` and `auth` manage API keys and custom endpoints across all 16 built-in model providers (including `unsloth` and `runpod`), `brave`, `gateway`, and any number of user-defined custom endpoints (`~/.runvil/endpoints.toml`), storing secrets in the native OS keyring (Windows Credential Manager, macOS Keychain, or Linux Secret Service) with automatic AES-256-GCM fallback vault (`~/.runvil/credentials.vault.toml`) on headless SSH/Linux. Bare `runvil login` (or `runvil auth`) opens the local `127.0.0.1` browser console; `runvil login openrouter` kicks off 1-click PKCE minting; `status`, `set`, `remove`, `test`, and `add-endpoint` manage credentials and custom endpoints from the terminal.
 - `--help-model` prints a compact model entry card combining core CLI commands with the Host's live help scope index (installed Packs, tool IDs, prelude availability, and approximate sizes).
 - `doc [TOPIC...]` renders Markdown documentation directly from `runvil::Host::help`: omit topics for `index`, pass `all` for the full manual (Engine reference, every installed Pack's full tool JSON schemas, authoring notes, and prelude docs), or pass one or more scopes such as `engine`, `engine/language`, `engine/tools`, `engine/var`, `web`, `urls`, `lexical`, `runvil/std`, or `std/read`.
 - `replay`, `step`, and `continue` read `<RUN_ID>`'s saved prompt path, arguments, and model from the journal. Pass `[PROMPT_FILE]`, `--input`, `--input-file`, or `--model` only to override them. Each creates a new self-contained child run (`parent_run_id = <RUN_ID>`) and leaves the parent run untouched.
@@ -85,6 +88,7 @@ runvil doc [TOPIC...] [PLUGIN_OPTIONS]
 | `--workdir <DIR>` | Mount real directory `DIR` as `/` for tool calls. Omitted uses an isolated in-memory VFS. `store` is always isolated in memory. |
 | `--check` | (`run` only) Validate prompt, includes, plugins, and input offline, then exit without opening a journal or calling a model. |
 | `--timeout <SECONDS>` | Hard wall-clock timeout in seconds (positive integer; exits with code `4`). |
+| `--no-keyring` | Skip OS keyring and encrypted vault credential lookups for this run (use only CLI flags and environment variables). |
 | `--error-format <text\|json>` | Diagnostic format on stderr. Use `json` when parsing errors programmatically. |
 
 ### Model & Inference Routing
@@ -114,6 +118,9 @@ Built-in direct provider prefixes and their API key environment variables:
 | `minimax/<model>` | `MINIMAX_API_KEY` |
 | `nvidia/<model>` | `NVIDIA_API_KEY` |
 | `stepfun/<model>` | `STEPFUN_API_KEY` |
+| `unsloth/<model>` (aliases `unsloth-studio/`, `unsloth-desktop/`) | `UNSLOTH_STUDIO_AUTH_TOKEN` (`http://127.0.0.1:8888/v1` default) |
+| `runpod/<endpoint_id>/<model>` (or `runpod/<model>` with saved RunPod Base URL) | `RUNPOD_API_KEY` |
+| `<custom-id>/<model>` (added via `runvil login` or `runvil auth add-endpoint`) | `RUNVIL_CUSTOM_<ID>_API_KEY` |
 
 Direct cloud providers synthesize a single-model catalog entry (`context = 200,000`, `thinking = Never`), except `gemini/<model>` (and `google/<model>`), which advertises `context = 1,048,576`, `max_output = 65,536`, and `thinking = Switchable`. Both direct and Gateway model/catalog HTTP clients, as well as `web/search`, automatically retry transient pre-stream `429`, `502`, `503` (and `529`), and `504` responses with jittered backoff honoring `Retry-After`, `retry-after-ms`, and JSON `retryDelay` hints (up to `3` model retries `<= 65s` and `2` search retries `<= 10s`; hard/daily/monthly `429` quota lockouts fail fast).
 
@@ -176,6 +183,21 @@ Only one cutoff flag (`--until-before`, `--until-after`, `--until-record`) may b
 | `--task <TASK_ID>` | Filter `usage`, `timeline`, `--events`, and `--effects` to one task ID. |
 | `--json` | Emit one redacted JSON document to stdout (including `usage` and optional `diff`). |
 
+### Credentials & OS Keyring (`auth`)
+
+Credential lookup precedence on live runs: `CLI flag` -> `Process environment variable` -> `OS Keyring` -> `Encrypted local vault (~/.runvil/credentials.vault.toml)` (disabled when `--no-keyring`, `--check`, or `--offline` is passed). In interactive TTY sessions (`--error-format text`), missing or HTTP `401`/`403` rejected provider keys offer to launch `runvil auth` pre-focused on the failing provider and retry automatically once saved.
+
+| Command | Meaning |
+|---|---|
+| `login [<PROVIDER>] [--no-open]` | Launch the local `127.0.0.1` Runvil Credentials Console (optionally focused on `<PROVIDER>`, or starting 1-click PKCE when `<PROVIDER>` is `openrouter`). |
+| `auth [ui] [--focus <PROVIDER>] [--no-open]` | Launch the local `127.0.0.1` Runvil Credentials Console in the system browser. |
+| `auth status [--json]` | Show active keystore backend, source (`env`, `keyring`, `vault`, `unset`), and masked hints for all built-in and custom endpoints. |
+| `auth set <PROVIDER> [--url <URL>] [--stdin] [--verify]` | Store or replace a key (and optional custom Base URL) via masked TTY prompt or `--stdin`. |
+| `auth add-endpoint <ID> --url <URL> [--name <TITLE>] [--dialect <openai\|anthropic\|gemini>] [--stdin]` | Register or update a custom endpoint usable via `--model <ID>/<MODEL>` (you can register multiple RunPod, Unsloth, or vLLM endpoints). |
+| `auth remove <PROVIDER>` | Delete a stored key (and custom endpoint entry when `<PROVIDER>` is user-defined). |
+| `auth test [<PROVIDER>] [--json]` | Probe one or all configured credentials against their upstream endpoints. |
+| `auth login openrouter [--no-open]` | Mint and save an `OPENROUTER_API_KEY` in one click via browser OAuth PKCE. |
+
 ## Environment Variables
 
 - `RUNVIL_MODEL` - default `--model`
@@ -184,6 +206,8 @@ Only one cutoff flag (`--until-before`, `--until-after`, `--until-record`) may b
 - `BRAVE_API_KEY` - default `--brave-key` for direct Brave `web/search` when running without a Gateway (always redacted from diagnostics, traces, and inspect output)
 - `RUNVIL_SEARCH_RPS` - default `--search-rps` positive finite requests-per-second cap for `web/search` (invalid values exit `2`)
 - `BRAVE_SEARCH_BASE_URL` - override Brave Search API base URL for direct `web/search` (default `https://api.search.brave.com/res/v1`)
+- `<PROVIDER>_BASE_URL` (defined per entry in `providers.toml`, such as `GEMINI_BASE_URL`, `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `OPENROUTER_BASE_URL`, `MOONSHOT_BASE_URL`, `DASHSCOPE_BASE_URL`) - override a direct provider's default API base URL
+- `RUNVIL_CREDENTIALS_DIR` - override the encrypted fallback vault directory (and use vault-only mode without touching the host OS keyring)
 - `RUNVIL_JOURNAL` - default `--journal`
 - `RUNVIL_INCLUDE_DIRS` - OS path-list of extra prompt include directories (searched after prompt dir and `--include-dir`)
 

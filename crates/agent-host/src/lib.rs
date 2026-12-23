@@ -20,6 +20,7 @@ mod trace;
 pub use crate::args::InputSource;
 pub use crate::plugins::PluginOptions;
 pub use crate::redact::Redactor;
+pub use crate::runner::CustomProviderSpec;
 pub use crate::runner::HostError;
 pub use crate::runner::HostFailure;
 pub use crate::runner::JournalOptions;

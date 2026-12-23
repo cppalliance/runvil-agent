@@ -120,13 +120,20 @@ fn classify_host_or_provider_reason(
             ExitKind::Gateway,
             String::from("provider.auth_failed"),
             format!(
-                "Set `{name}` in the environment to call `{path}` directly, or pass `--gateway-url` / `RUNVIL_GATEWAY_URL` to route through a Runvil Gateway."
+                "Run `runvil auth` (or `runvil auth set {name}`) to store a key in your OS keyring, set `{name}` in the environment to call `{path}` directly, or pass `--gateway-url` / `RUNVIL_GATEWAY_URL` to route through a Runvil Gateway."
+            ),
+        )),
+        "provider_rejected_key" => Some((
+            ExitKind::Gateway,
+            String::from("provider.auth_failed"),
+            format!(
+                "The upstream provider for `{path}` rejected `{name}` (HTTP 401/403). Run `runvil auth` (or `runvil auth set {name} --verify`) to replace the expired or invalid key."
             ),
         )),
         "provider_empty_key" => Some((
             ExitKind::Gateway,
             String::from("provider.auth_failed"),
-            format!("Set `{name}` to a non-empty API key."),
+            format!("Set `{name}` to a non-empty API key or run `runvil auth set {name}`."),
         )),
         "provider_config" => Some((
             ExitKind::Gateway,
@@ -139,7 +146,7 @@ fn classify_host_or_provider_reason(
             ExitKind::Gateway,
             String::from("provider.auth_failed"),
             String::from(
-                "Pass a non-empty Brave Search API key after `--brave-key` or set `BRAVE_API_KEY`.",
+                "Pass a non-empty Brave Search API key after `--brave-key`, set `BRAVE_API_KEY`, or run `runvil auth set brave`.",
             ),
         )),
         "brave_base_url" => Some((

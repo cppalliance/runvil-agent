@@ -34,7 +34,7 @@ use crate::redact::Redactor;
 use crate::sys;
 use crate::trace::{NoopRecorder, TraceRecorder, TraceRunHeader, TraceTarget};
 
-pub use self::broker::ModelOptions;
+pub use self::broker::{CustomProviderSpec, ModelOptions};
 pub use self::journal::{JournalOptions, ReplaySpec, resolve_journal_path};
 
 const CANCEL_GRACE_WINDOW: Duration = Duration::from_secs(2);
@@ -344,10 +344,13 @@ pub async fn execute(request: RunRequest) -> Result<RunOutcome, HostFailure> {
 async fn prepare_host_and_env(
     mut request: RunRequest,
 ) -> Result<(Arc<Host>, ExecEnv), HostFailure> {
-    let redactor = Redactor::from_env(
+    let mut redactor = Redactor::from_env(
         request.model.gateway_key.as_deref(),
         request.model.brave_key.as_deref(),
     );
+    for stored_key in request.model.provider_keys.values() {
+        redactor.add_secret(stored_key);
+    }
     let offline = request.model.offline;
     let initial_display = request
         .prompt
@@ -1598,8 +1601,17 @@ mod tests {
         let (spec, upstream) =
             harness_client::resolve_model_slug("stepfun/step-2").expect("stepfun spec");
         if env::var_os(spec.key_env).is_none() {
-            let err = broker::resolve_direct_provider(spec, upstream, "stepfun/step-2")
-                .expect_err("missing STEPFUN_API_KEY should return error");
+            let empty = BTreeMap::new();
+            let mut redactor = Redactor::default();
+            let err = broker::resolve_direct_provider(
+                spec,
+                upstream,
+                "stepfun/step-2",
+                &empty,
+                &empty,
+                &mut redactor,
+            )
+            .expect_err("missing STEPFUN_API_KEY should return error");
             assert_eq!(err.code, ErrorCode::InvalidValue);
             assert!(err.message.contains(spec.key_env));
             assert!(!err.prose.is_empty());

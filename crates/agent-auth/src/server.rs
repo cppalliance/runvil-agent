@@ -1,0 +1,1059 @@
+//! Local `127.0.0.1` HTTP/1.1 console server and direct OpenRouter PKCE login
+//! listener.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::time;
+use url::Url;
+
+use crate::browser::open_browser;
+use crate::catalog::find_provider;
+use crate::endpoints::CustomDialect;
+use crate::error::AuthError;
+use crate::pkce::{PkceSession, constant_time_str_eq};
+use crate::store::{CredentialStatus, CredentialStore, StorageKind};
+use crate::vault::{fill_random, hex_encode};
+use crate::verify::{VerifyOutcome, verify_credential};
+
+const UI_HTML: &str = include_str!("ui.html");
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 32 * 1024;
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(15);
+const CSP_HEADER: &str =
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'";
+
+/// Configuration options for [`run_console`] and [`start_console`].
+#[derive(Debug, Clone)]
+pub struct ConsoleOptions {
+    /// Optional provider id (`"gemini"`) to scroll and focus on page load.
+    pub focus: Option<String>,
+    /// Whether to invoke [`open_browser`] automatically once bound.
+    pub open_browser: bool,
+    /// Maximum idle lifetime before the local server shuts down automatically.
+    pub idle_timeout: Duration,
+    /// Optional override for OpenRouter's OAuth authorize URL (used in tests).
+    pub oauth_authorize_override: Option<String>,
+    /// Optional override for OpenRouter's OAuth token URL (used in tests).
+    pub oauth_token_override: Option<String>,
+}
+
+impl Default for ConsoleOptions {
+    fn default() -> Self {
+        Self {
+            focus: None,
+            open_browser: true,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            oauth_authorize_override: None,
+            oauth_token_override: None,
+        }
+    }
+}
+
+/// Running loopback console handle for programmatic inspection and tests.
+#[derive(Debug)]
+pub struct ConsoleHandle {
+    addr: SocketAddr,
+    session_token: String,
+    url: String,
+    shutdown_tx: watch::Sender<bool>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl ConsoleHandle {
+    /// Bound `127.0.0.1:<port>` socket address.
+    #[must_use]
+    pub const fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Random per-launch CSRF token expected in `X-Runvil-Token`.
+    #[must_use]
+    pub fn session_token(&self) -> &str {
+        &self.session_token
+    }
+
+    /// Full browser launch URL including `#token=...`.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Signals graceful shutdown and awaits completion.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.join.await;
+    }
+
+    /// Waits until the user clicks Done, `SIGINT` arrives, or idle timeout expires.
+    pub async fn wait(self) {
+        let _ = self.join.await;
+    }
+}
+
+#[derive(Clone)]
+struct ServerState {
+    store: CredentialStore,
+    port: u16,
+    session_token: String,
+    focus: Option<String>,
+    oauth_authorize_override: Option<String>,
+    oauth_token_override: Option<String>,
+    pkce: Arc<Mutex<Option<PkceSession>>>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+struct RawRequest {
+    method: String,
+    target: String,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+struct HttpResponse {
+    status: u16,
+    reason: &'static str,
+    content_type: &'static str,
+    extra_headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+#[derive(Serialize)]
+struct StatusPayload {
+    storage_kind: StorageKind,
+    storage_label: &'static str,
+    focus: Option<String>,
+    providers: Vec<CredentialStatus>,
+}
+
+#[derive(Deserialize)]
+struct SaveRequest {
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    verify: bool,
+}
+
+#[derive(Deserialize)]
+struct CreateCustomRequest {
+    id: String,
+    #[serde(default)]
+    display_name: String,
+    base_url: String,
+    #[serde(default)]
+    dialect: CustomDialect,
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    verify: bool,
+}
+
+#[derive(Serialize)]
+struct SavePayload {
+    stored_in: &'static str,
+    status: CredentialStatus,
+    verify: Option<VerifyOutcome>,
+}
+
+#[derive(Serialize)]
+struct DeletePayload {
+    removed: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct VerifyRequest {
+    value: Option<String>,
+    base_url: Option<String>,
+}
+
+#[derive(Serialize)]
+struct OAuthStartPayload {
+    authorize_url: String,
+}
+
+/// Starts the loopback auth console on `127.0.0.1:0` and returns its live handle.
+///
+/// # Errors
+/// Returns [`AuthError`] if random token generation or loopback socket binding fails.
+pub async fn start_console(
+    store: CredentialStore,
+    options: ConsoleOptions,
+) -> Result<ConsoleHandle, AuthError> {
+    let mut token_bytes = [0_u8; 24];
+    fill_random(&mut token_bytes)?;
+    let session_token = hex_encode(&token_bytes);
+
+    let focus = match options.focus.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(store.lookup_provider(raw)?.0.id),
+        _ => None,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let port = addr.port();
+
+    let url = match &focus {
+        Some(id) => format!("http://127.0.0.1:{port}/#token={session_token}&focus={id}"),
+        None => format!("http://127.0.0.1:{port}/#token={session_token}"),
+    };
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let state = ServerState {
+        store,
+        port,
+        session_token: session_token.clone(),
+        focus,
+        oauth_authorize_override: options.oauth_authorize_override,
+        oauth_token_override: options.oauth_token_override,
+        pkce: Arc::new(Mutex::new(None)),
+        shutdown_tx: shutdown_tx.clone(),
+    };
+
+    if options.open_browser {
+        let _ = open_browser(&url);
+    }
+
+    let idle_timeout = options.idle_timeout;
+    let join = tokio::spawn(accept_loop(listener, state, shutdown_rx, idle_timeout));
+
+    Ok(ConsoleHandle {
+        addr,
+        session_token,
+        url,
+        shutdown_tx,
+        join,
+    })
+}
+
+/// Runs the local browser console until the user clicks Done, `Ctrl+C` arrives,
+/// or `options.idle_timeout` elapses. Prints the clickable URL to `stderr`.
+///
+/// # Errors
+/// Returns [`AuthError`] if binding the loopback socket fails.
+pub async fn run_console(store: CredentialStore, options: ConsoleOptions) -> Result<(), AuthError> {
+    let handle = start_console(store, options).await?;
+    eprintln!("Runvil Credentials Console listening at:");
+    eprintln!("  {}", handle.url());
+    eprintln!("Press Ctrl+C or click Done in the browser when finished.");
+
+    tokio::select! {
+        () = handle.wait() => Ok(()),
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("\nClosing Runvil Credentials Console.");
+            Ok(())
+        }
+    }
+}
+
+/// Runs a standalone 1-click OpenRouter OAuth PKCE browser login and stores the
+/// minted key under `OPENROUTER_API_KEY`.
+///
+/// # Errors
+/// Returns [`AuthError`] on socket, timeout, CSRF state, or exchange failure.
+pub async fn login_openrouter_pkce(
+    store: &CredentialStore,
+    auto_open: bool,
+    authorize_override: Option<&str>,
+    token_override: Option<&str>,
+) -> Result<StorageKind, AuthError> {
+    let entry = find_provider("openrouter")?;
+    let Some(oauth) = &entry.oauth else {
+        return Err(AuthError::OAuth(String::from(
+            "OpenRouter OAuth metadata missing from providers.toml",
+        )));
+    };
+    let authorize_base = authorize_override.unwrap_or(&oauth.authorize_url);
+    let token_url = token_override.unwrap_or(&oauth.token_url).to_owned();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let callback_base = format!("http://127.0.0.1:{port}/oauth/openrouter/callback");
+
+    let session = PkceSession::generate(token_url)?;
+    let auth_url = session.authorize_url(authorize_base, &callback_base)?;
+
+    eprintln!("Open this URL in your browser to mint an OpenRouter API key:");
+    eprintln!("  {auth_url}");
+    if auto_open {
+        let _ = open_browser(&auth_url);
+    }
+
+    let deadline = time::Instant::now() + Duration::from_mins(5);
+    loop {
+        let accept_fut = listener.accept();
+        let (mut stream, _) = tokio::select! {
+            res = time::timeout_at(deadline, accept_fut) => {
+                res.map_err(|_| AuthError::OAuth(String::from("timed out waiting for browser callback")))??
+            }
+            _ = tokio::signal::ctrl_c() => {
+                return Err(AuthError::OAuth(String::from("canceled by Ctrl+C")));
+            }
+        };
+
+        let Some(req) = read_http_request(&mut stream).await? else {
+            continue;
+        };
+        let parsed = parse_target_url(port, &req.target)?;
+        if parsed.path() != "/oauth/openrouter/callback" {
+            let resp = html_response(404, "Not Found", "<p>Not found.</p>");
+            let _ = write_http_response(&mut stream, &resp).await;
+            continue;
+        }
+        let params: BTreeMap<_, _> = parsed.query_pairs().into_owned().collect();
+        let Some(code) = params.get("code") else {
+            let resp = html_response(
+                400,
+                "Bad Request",
+                "<p>Missing authorization code. Return to terminal and retry.</p>",
+            );
+            let _ = write_http_response(&mut stream, &resp).await;
+            return Err(AuthError::OAuth(String::from(
+                "OpenRouter callback did not provide a `code` parameter",
+            )));
+        };
+
+        match session
+            .exchange(code, params.get("state").map(String::as_str))
+            .await
+        {
+            Ok(minted_key) => {
+                let kind = store.set("openrouter", &minted_key)?;
+                let resp = html_response(
+                    200,
+                    "OK",
+                    "<!DOCTYPE html><html><body style=\"background:#181818;color:#F0F0F0;font-family:sans-serif;display:grid;place-items:center;height:100vh;margin:0;\"><div><h2 style=\"margin:0 0 8px;color:#3FA266;\">OpenRouter Connected</h2><p style=\"color:#F0F0F0BD;margin:0;\">API key saved to your keystore. You can close this tab.</p></div></body></html>",
+                );
+                let _ = write_http_response(&mut stream, &resp).await;
+                return Ok(kind);
+            }
+            Err(err) => {
+                let resp = html_response(
+                    502,
+                    "Bad Gateway",
+                    "<p>Key exchange failed. Check terminal output for details.</p>",
+                );
+                let _ = write_http_response(&mut stream, &resp).await;
+                return Err(err);
+            }
+        }
+    }
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    state: ServerState,
+    mut shutdown_rx: watch::Receiver<bool>,
+    idle_timeout: Duration,
+) {
+    let mut deadline = Box::pin(time::sleep(idle_timeout));
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            () = &mut deadline => {
+                break;
+            }
+            accepted = listener.accept() => {
+                let Ok((stream, _peer)) = accepted else {
+                    break;
+                };
+                deadline.as_mut().reset(time::Instant::now() + idle_timeout);
+                let conn_state = state.clone();
+                tokio::spawn(async move {
+                    let _ = time::timeout(CONNECTION_TIMEOUT, handle_connection(stream, conn_state)).await;
+                });
+            }
+        }
+    }
+}
+
+async fn handle_connection(mut stream: TcpStream, state: ServerState) -> Result<(), AuthError> {
+    let Some(req) = read_http_request(&mut stream).await? else {
+        return Ok(());
+    };
+    let response = dispatch_request(&req, &state).await;
+    write_http_response(&mut stream, &response).await
+}
+
+async fn dispatch_request(req: &RawRequest, state: &ServerState) -> HttpResponse {
+    if !valid_host_header(&req.headers, state.port) {
+        return json_error(403, "Forbidden", "invalid Host header");
+    }
+    let Ok(target_url) = parse_target_url(state.port, &req.target) else {
+        return json_error(400, "Bad Request", "malformed request URI");
+    };
+    let path = target_url.path();
+
+    if req.method == "GET" && path == "/" {
+        return html_response(200, "OK", UI_HTML);
+    }
+    if req.method == "GET" && path == "/favicon.ico" {
+        return HttpResponse {
+            status: 204,
+            reason: "No Content",
+            content_type: "text/plain; charset=utf-8",
+            extra_headers: Vec::new(),
+            body: Vec::new(),
+        };
+    }
+    if req.method == "GET" && path == "/oauth/openrouter/callback" {
+        return handle_oauth_callback(&target_url, state).await;
+    }
+
+    if let Err(resp) = check_api_csrf(req, state) {
+        return resp;
+    }
+
+    dispatch_authenticated_api(req, path, state).await
+}
+
+fn check_api_csrf(req: &RawRequest, state: &ServerState) -> Result<(), HttpResponse> {
+    let expected_origin = format!("http://127.0.0.1:{}", state.port);
+    if let Some(origin) = req.headers.get("origin")
+        && origin != &expected_origin
+    {
+        return Err(json_error(403, "Forbidden", "cross-origin request denied"));
+    }
+    if let Some(fetch_site) = req.headers.get("sec-fetch-site")
+        && !matches!(fetch_site.as_str(), "same-origin" | "none")
+    {
+        return Err(json_error(403, "Forbidden", "cross-site request denied"));
+    }
+    let Some(supplied_token) = req.headers.get("x-runvil-token") else {
+        return Err(json_error(403, "Forbidden", "missing X-Runvil-Token"));
+    };
+    if !constant_time_str_eq(supplied_token.as_bytes(), state.session_token.as_bytes()) {
+        return Err(json_error(403, "Forbidden", "invalid X-Runvil-Token"));
+    }
+    Ok(())
+}
+
+async fn dispatch_authenticated_api(
+    req: &RawRequest,
+    path: &str,
+    state: &ServerState,
+) -> HttpResponse {
+    if req.method == "GET" && path == "/api/status" {
+        return match state.store.list_status() {
+            Ok(providers) => json_ok(&StatusPayload {
+                storage_kind: state.store.storage_kind(),
+                storage_label: state.store.storage_kind().label(),
+                focus: state.focus.clone(),
+                providers,
+            }),
+            Err(err) => json_error(500, "Internal Server Error", &err.to_string()),
+        };
+    }
+
+    if req.method == "POST" && path == "/api/done" {
+        let _ = state.shutdown_tx.send(true);
+        return json_ok(&serde_json::json!({ "ok": true }));
+    }
+
+    if req.method == "POST" && path == "/api/oauth/openrouter/start" {
+        return handle_oauth_start(state);
+    }
+
+    if req.method == "POST" && path == "/api/custom-endpoints" {
+        return handle_create_custom(&req.body, state).await;
+    }
+
+    if let Some(rest) = path.strip_prefix("/api/credentials/") {
+        if let Some(id) = rest.strip_suffix("/verify")
+            && req.method == "POST"
+        {
+            return handle_verify_credential(id, &req.body, state).await;
+        }
+        if !rest.contains('/') {
+            return match req.method.as_str() {
+                "PUT" => handle_put_credential(rest, &req.body, state).await,
+                "DELETE" => handle_delete_credential(rest, state),
+                _ => json_error(405, "Method Not Allowed", "unsupported method"),
+            };
+        }
+    }
+
+    json_error(404, "Not Found", "unknown API endpoint")
+}
+
+async fn handle_create_custom(body: &[u8], state: &ServerState) -> HttpResponse {
+    let Ok(parsed) = serde_json::from_slice::<CreateCustomRequest>(body) else {
+        return json_error(400, "Bad Request", "malformed custom endpoint JSON");
+    };
+    let entry = match state.store.upsert_custom_endpoint(
+        &parsed.id,
+        &parsed.display_name,
+        &parsed.base_url,
+        parsed.dialect,
+        parsed.value.as_deref(),
+    ) {
+        Ok(entry) => entry,
+        Err(err) => return json_error(400, "Bad Request", &err.to_string()),
+    };
+    let verify = if parsed.verify
+        && let Some(ref key) = parsed.value.filter(|v| !v.trim().is_empty())
+    {
+        verify_credential(&entry, key, Some(&entry.base_url))
+            .await
+            .ok()
+    } else {
+        None
+    };
+    match state.store.status_for(&entry, true) {
+        Ok(status) => json_ok(&SavePayload {
+            stored_in: state.store.storage_kind().label(),
+            status,
+            verify,
+        }),
+        Err(err) => json_error(500, "Internal Server Error", &err.to_string()),
+    }
+}
+
+async fn handle_put_credential(id: &str, body: &[u8], state: &ServerState) -> HttpResponse {
+    let Ok((entry, is_custom)) = state.store.lookup_provider(id) else {
+        return json_error(404, "Not Found", "unknown provider");
+    };
+    let Ok(parsed) = serde_json::from_slice::<SaveRequest>(body) else {
+        return json_error(400, "Bad Request", "expected JSON object");
+    };
+    if let Some(ref url_field) = parsed.base_url
+        && let Err(err) = state.store.set_base_url(&entry.id, Some(url_field))
+    {
+        return json_error(400, "Bad Request", &err.to_string());
+    }
+    let trimmed_val = parsed
+        .value
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let stored_kind = match trimmed_val {
+        Some(secret) => match state.store.set(&entry.id, secret) {
+            Ok(kind) => kind,
+            Err(err) => return json_error(400, "Bad Request", &err.to_string()),
+        },
+        None if parsed.base_url.is_some() => state.store.storage_kind(),
+        None => return json_error(400, "Bad Request", "provide an API key or Base URL to save"),
+    };
+    let effective_url = state.store.effective_base_url(&entry).ok();
+    let verify = if parsed.verify {
+        let key_for_probe = match trimmed_val {
+            Some(k) => Some(k.to_owned()),
+            None => state
+                .store
+                .resolve_entry(&entry)
+                .ok()
+                .flatten()
+                .map(|(k, _)| k),
+        };
+        match key_for_probe {
+            Some(k) => verify_credential(&entry, &k, effective_url.as_deref())
+                .await
+                .ok(),
+            None => None,
+        }
+    } else {
+        None
+    };
+    match state.store.status_for(&entry, is_custom) {
+        Ok(status) => json_ok(&SavePayload {
+            stored_in: stored_kind.label(),
+            status,
+            verify,
+        }),
+        Err(err) => json_error(500, "Internal Server Error", &err.to_string()),
+    }
+}
+
+fn handle_delete_credential(id: &str, state: &ServerState) -> HttpResponse {
+    let Ok((entry, _)) = state.store.lookup_provider(id) else {
+        return json_error(404, "Not Found", "unknown provider");
+    };
+    match state.store.remove(&entry.id) {
+        Ok(removed) => json_ok(&DeletePayload { removed }),
+        Err(err) => json_error(500, "Internal Server Error", &err.to_string()),
+    }
+}
+
+async fn handle_verify_credential(id: &str, body: &[u8], state: &ServerState) -> HttpResponse {
+    let Ok((entry, _)) = state.store.lookup_provider(id) else {
+        return json_error(404, "Not Found", "unknown provider");
+    };
+    let parsed = if body.is_empty() {
+        VerifyRequest::default()
+    } else {
+        match serde_json::from_slice::<VerifyRequest>(body) {
+            Ok(req) => req,
+            Err(_) => return json_error(400, "Bad Request", "malformed JSON body"),
+        }
+    };
+    let candidate = match parsed.value.filter(|v| !v.trim().is_empty()) {
+        Some(val) => val,
+        None => match state.store.resolve_entry(&entry) {
+            Ok(Some((val, _src))) => val,
+            Ok(None) => {
+                return json_error(400, "Bad Request", "credential is not configured yet");
+            }
+            Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
+        },
+    };
+    let stored_url = state.store.effective_base_url(&entry).ok();
+    let url_override = parsed
+        .base_url
+        .as_deref()
+        .filter(|u| !u.trim().is_empty())
+        .or(stored_url.as_deref());
+    match verify_credential(&entry, &candidate, url_override).await {
+        Ok(outcome) => json_ok(&outcome),
+        Err(err) => json_error(400, "Bad Request", &err.to_string()),
+    }
+}
+
+fn handle_oauth_start(state: &ServerState) -> HttpResponse {
+    let Ok(entry) = find_provider("openrouter") else {
+        return json_error(500, "Internal Server Error", "openrouter missing");
+    };
+    let Some(oauth) = &entry.oauth else {
+        return json_error(500, "Internal Server Error", "openrouter oauth missing");
+    };
+    let authorize_url = state
+        .oauth_authorize_override
+        .as_deref()
+        .unwrap_or(&oauth.authorize_url);
+    let token_url = state
+        .oauth_token_override
+        .clone()
+        .unwrap_or_else(|| oauth.token_url.clone());
+
+    let session = match PkceSession::generate(token_url) {
+        Ok(session) => session,
+        Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
+    };
+    let callback_base = format!("http://127.0.0.1:{}/oauth/openrouter/callback", state.port);
+    let redirect = match session.authorize_url(authorize_url, &callback_base) {
+        Ok(url) => url,
+        Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
+    };
+    {
+        let mut slot = state
+            .pkce
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(session);
+    }
+    json_ok(&OAuthStartPayload {
+        authorize_url: redirect,
+    })
+}
+
+async fn handle_oauth_callback(target_url: &Url, state: &ServerState) -> HttpResponse {
+    let params: BTreeMap<_, _> = target_url.query_pairs().into_owned().collect();
+    let session = {
+        let mut slot = state
+            .pkce
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.take()
+    };
+    let Some(session) = session else {
+        return redirect_to_console(state, "openrouter_err");
+    };
+    let Some(code) = params.get("code") else {
+        return redirect_to_console(state, "openrouter_err");
+    };
+    match session
+        .exchange(code, params.get("state").map(String::as_str))
+        .await
+    {
+        Ok(minted) => {
+            if state.store.set("openrouter", &minted).is_ok() {
+                redirect_to_console(state, "openrouter_ok")
+            } else {
+                redirect_to_console(state, "openrouter_err")
+            }
+        }
+        Err(_) => redirect_to_console(state, "openrouter_err"),
+    }
+}
+
+fn redirect_to_console(state: &ServerState, notice: &str) -> HttpResponse {
+    let location = format!(
+        "http://127.0.0.1:{}/#token={}&focus=openrouter&oauth={notice}",
+        state.port, state.session_token
+    );
+    HttpResponse {
+        status: 302,
+        reason: "Found",
+        content_type: "text/plain; charset=utf-8",
+        extra_headers: vec![(String::from("Location"), location)],
+        body: b"Redirecting...".to_vec(),
+    }
+}
+
+fn valid_host_header(headers: &BTreeMap<String, String>, port: u16) -> bool {
+    let Some(host) = headers.get("host") else {
+        return false;
+    };
+    host == &format!("127.0.0.1:{port}")
+}
+
+fn parse_target_url(port: u16, target: &str) -> Result<Url, AuthError> {
+    if !target.starts_with('/') {
+        return Err(AuthError::InvalidUrl(String::from(
+            "expected origin-form path",
+        )));
+    }
+    Url::parse(&format!("http://127.0.0.1:{port}{target}"))
+        .map_err(|err| AuthError::InvalidUrl(err.to_string()))
+}
+
+fn html_response(status: u16, reason: &'static str, html: &str) -> HttpResponse {
+    HttpResponse {
+        status,
+        reason,
+        content_type: "text/html; charset=utf-8",
+        extra_headers: vec![(
+            String::from("Content-Security-Policy"),
+            String::from(CSP_HEADER),
+        )],
+        body: html.as_bytes().to_vec(),
+    }
+}
+
+fn json_ok<T: Serialize>(payload: &T) -> HttpResponse {
+    let bytes = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    HttpResponse {
+        status: 200,
+        reason: "OK",
+        content_type: "application/json; charset=utf-8",
+        extra_headers: Vec::new(),
+        body: bytes,
+    }
+}
+
+fn json_error(status: u16, reason: &'static str, message: &str) -> HttpResponse {
+    let bytes = serde_json::to_vec(&serde_json::json!({ "error": message }))
+        .unwrap_or_else(|_| b"{\"error\":\"internal error\"}".to_vec());
+    HttpResponse {
+        status,
+        reason,
+        content_type: "application/json; charset=utf-8",
+        extra_headers: Vec::new(),
+        body: bytes,
+    }
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> Result<Option<RawRequest>, AuthError> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0_u8; 2048];
+    let header_end = loop {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(AuthError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "incomplete HTTP request headers",
+            )));
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err(AuthError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP request headers exceed 16 KiB limit",
+            )));
+        }
+    };
+
+    let mut headers_storage = [httparse::EMPTY_HEADER; 64];
+    let mut parsed = httparse::Request::new(&mut headers_storage);
+    let status = parsed.parse(&buf[..header_end]).map_err(|err| {
+        AuthError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid HTTP request: {err}"),
+        ))
+    })?;
+    if status.is_partial() {
+        return Err(AuthError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "partial HTTP headers",
+        )));
+    }
+
+    let method = parsed.method.unwrap_or("GET").to_owned();
+    let target = parsed.path.unwrap_or("/").to_owned();
+    let mut headers = BTreeMap::new();
+    for header in parsed.headers.iter() {
+        if let Ok(val) = std::str::from_utf8(header.value) {
+            headers.insert(header.name.to_ascii_lowercase(), val.trim().to_owned());
+        }
+    }
+
+    let content_len = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_len > MAX_BODY_BYTES {
+        return Err(AuthError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "HTTP request body exceeds 32 KiB limit",
+        )));
+    }
+
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_len {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Err(AuthError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated HTTP request body",
+            )));
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_len);
+
+    Ok(Some(RawRequest {
+        method,
+        target,
+        headers,
+        body,
+    }))
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|idx| idx + 4)
+}
+
+async fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> Result<(), AuthError> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
+        resp.status,
+        resp.reason,
+        resp.content_type,
+        resp.body.len()
+    );
+    for (name, val) in &resp.extra_headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(val);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(&resp.body).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use reqwest::Client;
+    use serde_json::Value;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    use super::{ConsoleOptions, start_console};
+    use crate::store::CredentialStore;
+
+    #[tokio::test]
+    async fn console_enforces_csrf_token_host_origin_and_never_echoes_raw_secrets() {
+        let store = CredentialStore::in_memory();
+        let raw_secret = "AIzaSySuperSecretKeyNeverEchoed9876";
+        store.set("gemini", raw_secret).expect("seed gemini");
+
+        let handle = start_console(
+            store.clone(),
+            ConsoleOptions {
+                focus: Some(String::from("google")),
+                open_browser: false,
+                idle_timeout: Duration::from_secs(30),
+                oauth_authorize_override: None,
+                oauth_token_override: None,
+            },
+        )
+        .await
+        .expect("start console");
+
+        let base = format!("http://127.0.0.1:{}", handle.addr().port());
+        let token = handle.session_token().to_owned();
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client");
+
+        // 1. UI HTML loads without X-Runvil-Token.
+        let html_res = client.get(format!("{base}/")).send().await.expect("GET /");
+        assert_eq!(html_res.status().as_u16(), 200);
+        let html_text = html_res.text().await.expect("html text");
+        assert!(html_text.contains("Runvil Credentials"));
+
+        // 2. Missing X-Runvil-Token on /api/status is denied (403).
+        let unauth = client
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .expect("unauth");
+        assert_eq!(unauth.status().as_u16(), 403);
+
+        // 3. Cross-origin Origin header is denied even with valid token (403).
+        let bad_origin = client
+            .get(format!("{base}/api/status"))
+            .header("X-Runvil-Token", &token)
+            .header("Origin", "https://evil.example.com")
+            .send()
+            .await
+            .expect("bad origin");
+        assert_eq!(bad_origin.status().as_u16(), 403);
+
+        // 4. Authenticated /api/status succeeds, resolves focus="gemini", and masks secret.
+        let ok_res = client
+            .get(format!("{base}/api/status"))
+            .header("X-Runvil-Token", &token)
+            .send()
+            .await
+            .expect("ok status");
+        assert_eq!(ok_res.status().as_u16(), 200);
+        let raw_body = ok_res.text().await.expect("status body");
+        assert!(
+            !raw_body.contains(raw_secret),
+            "status payload must never contain raw secret"
+        );
+        let json: Value = serde_json::from_str(&raw_body).expect("json");
+        assert_eq!(json["focus"], "gemini");
+
+        // 5. PUT + DELETE round-trip via API.
+        let put_res = client
+            .put(format!("{base}/api/credentials/brave"))
+            .header("X-Runvil-Token", &token)
+            .json(&serde_json::json!({ "value": "BSANewBraveKey123456", "verify": false }))
+            .send()
+            .await
+            .expect("put brave");
+        assert_eq!(put_res.status().as_u16(), 200);
+
+        let del_res = client
+            .delete(format!("{base}/api/credentials/brave"))
+            .header("X-Runvil-Token", &token)
+            .send()
+            .await
+            .expect("delete brave");
+        assert_eq!(del_res.status().as_u16(), 200);
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn console_openrouter_pkce_flow_mints_and_stores_key_end_to_end() {
+        let mock_or = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock openrouter");
+        let mock_port = mock_or.local_addr().expect("addr").port();
+        let mock_task = tokio::spawn(async move {
+            let (mut stream, _) = mock_or.accept().await.expect("accept");
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).await.expect("read");
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            assert!(req_text.contains("POST /api/v1/auth/keys"));
+            assert!(req_text.contains("code_verifier"));
+            let body = r#"{"key":"sk-or-v1-minted-pkce-secret-9999"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.expect("write");
+        });
+
+        let store = CredentialStore::in_memory();
+        let handle = start_console(
+            store.clone(),
+            ConsoleOptions {
+                focus: None,
+                open_browser: false,
+                idle_timeout: Duration::from_secs(30),
+                oauth_authorize_override: Some(format!("http://127.0.0.1:{mock_port}/auth")),
+                oauth_token_override: Some(format!(
+                    "http://127.0.0.1:{mock_port}/api/v1/auth/keys"
+                )),
+            },
+        )
+        .await
+        .expect("start console");
+
+        let base = format!("http://127.0.0.1:{}", handle.addr().port());
+        let token = handle.session_token().to_owned();
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client");
+
+        let start: Value = client
+            .post(format!("{base}/api/oauth/openrouter/start"))
+            .header("X-Runvil-Token", &token)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .expect("oauth start")
+            .json()
+            .await
+            .expect("json");
+        let auth_url = Url::parse(start["authorize_url"].as_str().expect("url")).expect("parse");
+        let auth_q: std::collections::BTreeMap<_, _> =
+            auth_url.query_pairs().into_owned().collect();
+        let cb_url = Url::parse(auth_q.get("callback_url").expect("cb")).expect("parse cb");
+        let state_param = cb_url
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.into_owned())
+            .expect("state");
+
+        let cb_res = client
+            .get(format!(
+                "{base}/oauth/openrouter/callback?code=auth-code-123&state={state_param}"
+            ))
+            .send()
+            .await
+            .expect("callback");
+        assert_eq!(cb_res.status().as_u16(), 302);
+        let loc = cb_res
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(loc.contains("oauth=openrouter_ok"));
+
+        mock_task.await.expect("mock task");
+        let resolved = store
+            .resolve_for_run_with_env(true, |_| None)
+            .expect("resolve");
+        assert_eq!(
+            resolved
+                .provider_keys
+                .get("OPENROUTER_API_KEY")
+                .map(String::as_str),
+            Some("sk-or-v1-minted-pkce-secret-9999")
+        );
+
+        handle.shutdown().await;
+    }
+}

@@ -1,0 +1,1385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Runvil Credentials</title>
+<style>
+/* ==========================================================================
+   Cursor Dark tokens & glass UI primitives (lifted from @workshop/look)
+   ========================================================================== */
+:root {
+  --cursor-base: #F0F0F0;
+  --cursor-chrome: #141414;
+  --cursor-editor: #181818;
+  --cursor-sidebar: #141414;
+  --cursor-focus: #F0F0F0;
+  --cursor-accent: #81A1C1;
+  --cursor-brand: #F54E00;
+  --cursor-blue: #81A1C1;
+  --cursor-cyan: #88C0D0;
+  --cursor-green: #3FA266;
+  --cursor-red: #E34671;
+  --cursor-danger: #E34671;
+  --cursor-yellow: #F1B467;
+  --cursor-purple: #9386F2;
+
+  --cursor-bg-quinary: color-mix(in srgb, var(--cursor-base) 4%, transparent);
+  --cursor-bg-quaternary: color-mix(in srgb, var(--cursor-base) 6%, transparent);
+  --cursor-bg-tertiary: color-mix(in srgb, var(--cursor-base) 8%, transparent);
+  --cursor-bg-secondary: color-mix(in srgb, var(--cursor-base) 14%, transparent);
+  --cursor-bg-primary: color-mix(in srgb, var(--cursor-base) 20%, transparent);
+  --cursor-bg-active: #F0F0F01E;
+  --cursor-toolbar-hover: #5A5D5E50;
+  --cursor-bg-card: var(--cursor-bg-quaternary);
+  --cursor-bg-elevated: #181818;
+  --cursor-bg-input-field: color-mix(in srgb, var(--cursor-base) 3%, transparent);
+
+  --cursor-accent-hover: color-mix(in srgb, white 10%, var(--cursor-accent));
+  --cursor-accent-subtle: color-mix(in srgb, var(--cursor-accent) 12%, transparent);
+  --cursor-control-disabled-bg: var(--cursor-bg-tertiary);
+  --cursor-control-disabled-text: var(--cursor-text-quaternary);
+
+  --cursor-stroke-quaternary: color-mix(in srgb, var(--cursor-base) 4%, transparent);
+  --cursor-stroke-tertiary: color-mix(in srgb, var(--cursor-base) 8%, transparent);
+  --cursor-stroke-secondary: color-mix(in srgb, var(--cursor-base) 12%, transparent);
+  --cursor-stroke-primary: color-mix(in srgb, var(--cursor-base) 20%, transparent);
+  --cursor-stroke-focused: color-mix(in srgb, var(--cursor-focus) 15%, transparent);
+
+  --cursor-text-primary: #F0F0F0;
+  --cursor-text-secondary: color-mix(in srgb, var(--cursor-base) 74%, transparent);
+  --cursor-text-tertiary: color-mix(in srgb, var(--cursor-base) 60%, transparent);
+  --cursor-text-quaternary: color-mix(in srgb, var(--cursor-base) 36%, transparent);
+  --cursor-text-invert: #181818;
+
+  --cursor-shadow-primary: #00000066;
+  --cursor-shadow-secondary: color-mix(in srgb, var(--cursor-shadow-primary) 60%, transparent);
+  --cursor-box-shadow-base:
+    0 0 0 1px var(--cursor-stroke-tertiary),
+    0 0 4px 0px var(--cursor-shadow-secondary),
+    0 8px 24px -2px var(--cursor-shadow-secondary);
+
+  --bg: #181818;
+  --bg-raised: #141414;
+  --bg-hover: #F0F0F011;
+  --text: #F0F0F0;
+  --text-muted: #F0F0F0BD;
+  --text-faint: #F0F0F05C;
+  --input-placeholder: #F0F0F066;
+  --border: #F0F0F013;
+  --accent: #e4b570;
+  --danger: #E34671;
+  --danger-text: #FC6B83;
+
+  --font-prose: -apple-system, BlinkMacSystemFont, "Segoe WPC", "Segoe UI", sans-serif;
+  --code-font: Consolas, Menlo, Monaco, "Droid Sans Mono", "Courier New", monospace;
+  --font-size-xs: 11px;
+  --font-size-sm: 12px;
+  --font-size-base: 13px;
+  --font-size-lg: 14px;
+  --line-height-sm: 16px;
+  --line-height-base: 18px;
+  --letter-spacing-base: -0.08px;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 590;
+
+  --space-1: 4px;
+  --space-1-5: 6px;
+  --space-2: 8px;
+  --space-2-5: 10px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  --radius-sm: 4px;
+  --radius: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --radius-full: 9999px;
+
+  --height-xs: 22px;
+  --height-sm: 26px;
+  --height-base: 30px;
+
+  --duration-normal: 150ms;
+  --duration-slower: 300ms;
+
+  --led-size: 9px;
+  --led-green: #3FA266;
+  --led-amber: #F1B467;
+  --led-red: #ff2a4d;
+  --led-off: #F0F0F01A;
+  --led-core: #ffffff;
+  --led-glow-radius: 6px;
+  --led-lens-highlight: #F0F0F02E;
+  --led-lens-shadow: #00000073;
+
+  --toast-width: 340px;
+  --toast-margin: 6px;
+  --toast-blur: 40px;
+  --toast-icon-info: #3794FF;
+  --toast-icon-success: var(--cursor-green);
+  --toast-icon-warning: var(--cursor-yellow);
+  --toast-icon-error: var(--cursor-red);
+
+  --scrollbar-width: 10px;
+  --scrollbar-thumb: #F0F0F014;
+  --scrollbar-thumb-hover: #F0F0F024;
+  --focus-outline: 1px solid var(--cursor-stroke-focused);
+  --focus-outline-offset: -1px;
+}
+
+* { box-sizing: border-box; }
+
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+}
+::-webkit-scrollbar { width: var(--scrollbar-width); height: var(--scrollbar-width); }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: transparent; border-radius: 0; }
+:hover::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); }
+::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-thumb-hover); }
+::-webkit-scrollbar-corner { background: transparent; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--cursor-editor);
+  color: var(--cursor-text-primary);
+  font-family: var(--font-prose);
+  font-size: var(--font-size-base);
+  line-height: var(--line-height-base);
+  letter-spacing: var(--letter-spacing-base);
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Two-column Cursor Settings shell */
+.shell {
+  display: grid;
+  grid-template-columns: 248px 1fr;
+  height: 100vh;
+}
+
+.sidebar {
+  background: var(--cursor-sidebar);
+  border-right: 1px solid var(--border);
+  padding: var(--space-5) var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  user-select: none;
+}
+
+.brand-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2-5);
+  padding: 2px 4px;
+}
+
+.brand-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--accent) 16%, var(--cursor-bg-tertiary));
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, transparent);
+  color: var(--accent);
+  display: grid;
+  place-items: center;
+  font-weight: var(--font-weight-semibold);
+  font-size: var(--font-size-base);
+  flex-shrink: 0;
+}
+
+.brand-meta {
+  min-width: 0;
+  flex: 1;
+}
+.brand-title {
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-medium);
+  color: var(--cursor-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.brand-sub {
+  font-size: var(--font-size-xs);
+  color: var(--cursor-text-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.search-wrap {
+  position: relative;
+}
+.search-input {
+  width: 100%;
+  height: var(--height-base);
+  padding: 0 54px 0 var(--space-2-5);
+  border: 1px solid var(--cursor-stroke-secondary);
+  border-radius: var(--radius-lg);
+  background: var(--cursor-bg-input-field);
+  color: var(--cursor-text-primary);
+  font-family: inherit;
+  font-size: var(--font-size-sm);
+  outline: none;
+  transition: border-color var(--duration-normal) ease, background-color var(--duration-normal) ease;
+}
+.search-input::placeholder { color: var(--input-placeholder); }
+.search-input:focus {
+  border-color: var(--cursor-stroke-primary);
+  background: var(--cursor-bg-quinary);
+}
+.search-kbd {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 10px;
+  color: var(--cursor-text-quaternary);
+  background: #80808024;
+  border: 1px solid #33333388;
+  border-radius: 4px;
+  padding: 1px 5px;
+  pointer-events: none;
+}
+
+.nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nav-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  height: 32px;
+  padding: 0 var(--space-2-5);
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: transparent;
+  color: var(--cursor-text-secondary);
+  font-family: inherit;
+  font-size: var(--font-size-base);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--duration-normal) ease, color var(--duration-normal) ease;
+}
+.nav-item:hover {
+  background: var(--bg-hover);
+  color: var(--cursor-text-primary);
+}
+.nav-item.active {
+  background: var(--cursor-bg-tertiary);
+  color: var(--cursor-text-primary);
+  font-weight: var(--font-weight-medium);
+}
+.nav-badge {
+  font-size: var(--font-size-xs);
+  color: var(--cursor-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+.nav-item.active .nav-badge {
+  color: var(--cursor-text-secondary);
+}
+
+.sidebar-sep {
+  height: 1px;
+  background: var(--border);
+  margin: var(--space-1) 0;
+}
+
+.sidebar-footer {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.sidebar-note {
+  font-size: var(--font-size-xs);
+  color: var(--cursor-text-quaternary);
+  line-height: 1.45;
+  padding: 0 2px;
+}
+
+/* Main scrolling settings canvas */
+.main {
+  overflow-y: auto;
+  padding: 32px 44px 64px;
+}
+.main-inner {
+  max-width: 740px;
+}
+
+.page-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin-bottom: var(--space-6);
+}
+.page-title {
+  margin: 0;
+  font-size: 22px;
+  line-height: 28px;
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: -0.3px;
+}
+.page-subtitle {
+  margin: 4px 0 0;
+  font-size: var(--font-size-sm);
+  color: var(--cursor-text-tertiary);
+}
+.header-actions {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.section-group {
+  margin-bottom: var(--space-6);
+}
+.section-label {
+  margin: 0 0 var(--space-2-5);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+  color: var(--cursor-text-tertiary);
+}
+
+/* Glass card container matching Cursor Settings */
+.glass-card {
+  background: var(--cursor-bg-card);
+  border: 1px solid var(--cursor-stroke-tertiary);
+  border-radius: var(--radius-xl);
+  overflow: hidden;
+}
+
+.provider-row {
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--cursor-stroke-quaternary);
+  transition: background-color var(--duration-normal) ease;
+}
+.provider-row:last-child { border-bottom: 0; }
+.provider-row.focused-highlight {
+  background: color-mix(in srgb, var(--cursor-accent) 9%, transparent);
+  box-shadow: inset 2px 0 0 0 var(--cursor-accent);
+}
+
+.row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+.row-identity {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2-5);
+  min-width: 200px;
+}
+
+/* Status LEDs from @workshop/look/status-bar.css */
+.led {
+  width: var(--led-size);
+  height: var(--led-size);
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--led-off);
+  box-shadow: inset 0 1px 1px var(--led-lens-highlight), inset 0 -1px 2px var(--led-lens-shadow);
+}
+.led--green {
+  background: radial-gradient(circle, var(--led-core) 0%, var(--led-green) 60%);
+  box-shadow: 0 0 3px var(--led-green), 0 0 6px var(--led-green), 0 0 12px color-mix(in oklab, var(--led-green) 55%, transparent);
+}
+.led--amber {
+  background: radial-gradient(circle, var(--led-core) 0%, var(--led-amber) 60%);
+  box-shadow: 0 0 3px var(--led-amber), 0 0 6px var(--led-amber), 0 0 12px color-mix(in oklab, var(--led-amber) 55%, transparent);
+}
+.led--red {
+  background: radial-gradient(circle, var(--led-core) 0%, var(--led-red) 60%);
+  box-shadow: 0 0 3px var(--led-red), 0 0 6px var(--led-red), 0 0 12px color-mix(in oklab, var(--led-red) 55%, transparent);
+}
+
+.prov-title {
+  font-size: var(--font-size-lg);
+  font-weight: var(--font-weight-medium);
+  color: var(--cursor-text-primary);
+}
+.prov-env {
+  font-family: var(--code-font);
+  font-size: var(--font-size-xs);
+  color: var(--cursor-text-tertiary);
+  background: var(--cursor-bg-quinary);
+  border: 1px solid var(--cursor-stroke-tertiary);
+  border-radius: var(--radius-sm);
+  padding: 1px 6px;
+}
+
+.row-badges {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-full);
+  font-size: var(--font-size-xs);
+  border: 1px solid var(--cursor-stroke-secondary);
+  color: var(--cursor-text-tertiary);
+  background: var(--cursor-bg-quinary);
+}
+.chip--ok {
+  color: #66CA8B;
+  border-color: color-mix(in srgb, var(--cursor-green) 42%, transparent);
+  background: color-mix(in srgb, var(--cursor-green) 10%, transparent);
+}
+.chip--env {
+  color: var(--cursor-cyan);
+  border-color: color-mix(in srgb, var(--cursor-cyan) 42%, transparent);
+  background: color-mix(in srgb, var(--cursor-cyan) 10%, transparent);
+}
+.chip--bad {
+  color: var(--danger-text);
+  border-color: color-mix(in srgb, var(--danger) 42%, transparent);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+.chip-mono {
+  font-family: var(--code-font);
+  letter-spacing: 0.02em;
+}
+
+.row-sub {
+  margin: 6px 0 12px 19px;
+  font-size: var(--font-size-xs);
+  color: var(--cursor-text-tertiary);
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+.row-sub code {
+  font-family: var(--code-font);
+  color: var(--cursor-text-secondary);
+}
+
+.row-controls {
+  margin-left: 19px;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+/* Masked plain-text box (-webkit-text-security: disc avoids Chrome password popups) */
+.key-input {
+  flex: 1;
+  min-width: 230px;
+  height: var(--height-sm);
+  padding: 0 10px;
+  border: 1px solid var(--cursor-stroke-secondary);
+  border-radius: var(--radius);
+  background: var(--cursor-bg-input-field);
+  color: var(--cursor-text-primary);
+  font-family: var(--code-font);
+  font-size: var(--font-size-sm);
+  letter-spacing: 0.04em;
+  -webkit-text-security: disc;
+  outline: none;
+  transition: border-color var(--duration-normal) ease, background-color var(--duration-normal) ease;
+}
+.key-input.revealed { -webkit-text-security: none; letter-spacing: normal; }
+.key-input::placeholder {
+  -webkit-text-security: none;
+  letter-spacing: normal;
+  font-family: var(--font-prose);
+  color: var(--input-placeholder);
+}
+.key-input:focus {
+  border-color: var(--cursor-stroke-primary);
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-outline-offset);
+}
+
+.url-input, .plain-input, .select-input {
+  height: var(--height-sm);
+  padding: 0 10px;
+  border: 1px solid var(--cursor-stroke-secondary);
+  border-radius: var(--radius);
+  background: var(--cursor-bg-input-field);
+  color: var(--cursor-text-primary);
+  font-family: var(--code-font);
+  font-size: var(--font-size-xs);
+  outline: none;
+  transition: border-color var(--duration-normal) ease;
+}
+.url-input { flex: 1; min-width: 240px; }
+.plain-input { width: 100%; font-family: var(--font-prose); font-size: var(--font-size-sm); }
+.select-input { width: 100%; font-family: var(--font-prose); font-size: var(--font-size-sm); background: var(--cursor-chrome); }
+.url-input:focus, .plain-input:focus, .select-input:focus {
+  border-color: var(--cursor-stroke-primary);
+}
+.url-row {
+  margin: 0 0 8px 19px;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.url-label {
+  font-size: var(--font-size-xs);
+  color: var(--cursor-text-tertiary);
+  min-width: 56px;
+}
+
+/* Cursor Form Modal from @workshop/look/modal.css */
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  background: rgba(0, 0, 0, 0.56);
+  backdrop-filter: blur(8px);
+}
+.modal-overlay[hidden] { display: none; }
+.modal-card {
+  width: min(440px, calc(100vw - 32px));
+  border: 1px solid var(--cursor-stroke-secondary);
+  border-radius: var(--radius-xl);
+  background: var(--cursor-editor);
+  box-shadow: var(--cursor-box-shadow-base);
+  overflow: hidden;
+}
+.modal-head {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--cursor-stroke-tertiary);
+  font-size: var(--font-size-lg);
+  font-weight: var(--font-weight-medium);
+}
+.modal-body {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.field-group label {
+  font-size: var(--font-size-xs);
+  color: var(--cursor-text-secondary);
+}
+.modal-foot {
+  padding: 12px 18px;
+  border-top: 1px solid var(--cursor-stroke-tertiary);
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+/* Controls from @workshop/look/controls.css */
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: var(--height-sm);
+  padding-inline: 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--cursor-text-primary);
+  font-family: inherit;
+  font-size: var(--font-size-sm);
+  font-weight: 450;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--duration-normal) ease-out, color var(--duration-normal) ease-out, border-color var(--duration-normal) ease-out;
+}
+.button:disabled {
+  border-color: transparent;
+  background: var(--cursor-control-disabled-bg);
+  color: var(--cursor-control-disabled-text);
+  pointer-events: none;
+}
+.button-primary {
+  background: #3B82F6;
+  color: #ffffff;
+  font-weight: var(--font-weight-medium);
+}
+.button-primary:hover { background: #2563EB; }
+.button-accent {
+  background: var(--cursor-accent);
+  color: var(--cursor-text-invert);
+  font-weight: var(--font-weight-medium);
+}
+.button-accent:hover { background: var(--cursor-accent-hover); }
+.button-secondary {
+  background: var(--cursor-bg-tertiary);
+}
+.button-secondary:hover { background: var(--cursor-bg-secondary); }
+.button-outline {
+  border-color: var(--cursor-stroke-secondary);
+  background: var(--cursor-bg-quinary);
+}
+.button-outline:hover {
+  background: var(--cursor-bg-tertiary);
+  border-color: var(--cursor-stroke-primary);
+}
+.button-ghost {
+  color: var(--cursor-text-tertiary);
+}
+.button-ghost:hover {
+  background: var(--cursor-bg-tertiary);
+  color: var(--cursor-text-primary);
+}
+.button-danger {
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  color: var(--danger-text);
+}
+.button-danger:hover {
+  background: color-mix(in srgb, var(--danger) 18%, transparent);
+}
+
+.probe-msg {
+  margin: 8px 0 0 19px;
+  font-size: var(--font-size-xs);
+  color: var(--cursor-text-secondary);
+}
+.probe-msg--ok { color: #66CA8B; }
+.probe-msg--err { color: var(--danger-text); }
+
+.empty-state {
+  padding: 36px 24px;
+  text-align: center;
+  color: var(--cursor-text-tertiary);
+  font-size: var(--font-size-base);
+}
+
+/* Blurred toast stack from @workshop/look/toast.css */
+.toast-stack {
+  position: fixed;
+  bottom: 16px;
+  left: 16px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  pointer-events: none;
+}
+.toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  width: var(--toast-width);
+  margin: var(--toast-margin);
+  padding: 10px 12px;
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--cursor-bg-elevated) 84%, transparent);
+  box-shadow: var(--cursor-box-shadow-base);
+  backdrop-filter: blur(var(--toast-blur));
+  font-size: var(--font-size-sm);
+  line-height: var(--line-height-sm);
+  color: var(--text);
+  animation: toast-slide-up var(--duration-slower) ease-out;
+}
+@keyframes toast-slide-up {
+  from { opacity: 0; transform: translateY(14px); }
+  to { opacity: 1; transform: none; }
+}
+.toast-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-top: 4px;
+  flex-shrink: 0;
+}
+.toast--success .toast-dot { background: var(--toast-icon-success); }
+.toast--error .toast-dot { background: var(--toast-icon-error); }
+.toast--info .toast-dot { background: var(--toast-icon-info); }
+
+@media (max-width: 760px) {
+  .shell { grid-template-columns: 1fr; }
+  .sidebar { display: none; }
+  .main { padding: 20px; }
+}
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand-row">
+      <div class="brand-avatar">R</div>
+      <div class="brand-meta">
+        <div class="brand-title">Runvil Credentials</div>
+        <div class="brand-sub" id="storeLabel">Loading keystore...</div>
+      </div>
+    </div>
+
+    <div class="search-wrap">
+      <input id="searchInput" class="search-input" type="text" autocomplete="off" spellcheck="false" placeholder="Search providers">
+      <span class="search-kbd">Ctrl+F</span>
+    </div>
+
+    <nav class="nav-list" id="navList">
+      <button class="nav-item active" data-filter="all" type="button">
+        <span>All Providers</span><span class="nav-badge" id="count-all">0</span>
+      </button>
+      <button class="nav-item" data-filter="configured" type="button">
+        <span>Configured</span><span class="nav-badge" id="count-configured">0</span>
+      </button>
+      <div class="sidebar-sep"></div>
+      <button class="nav-item" data-filter="frontier" type="button">
+        <span>Frontier Models</span><span class="nav-badge" id="count-frontier">0</span>
+      </button>
+      <button class="nav-item" data-filter="fast" type="button">
+        <span>Fast &amp; Regional</span><span class="nav-badge" id="count-fast">0</span>
+      </button>
+      <button class="nav-item" data-filter="local" type="button">
+        <span>Local &amp; Custom</span><span class="nav-badge" id="count-local">0</span>
+      </button>
+      <button class="nav-item" data-filter="tools" type="button">
+        <span>Search &amp; Gateway</span><span class="nav-badge" id="count-tools">0</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-footer">
+      <div class="sidebar-note">
+        Secrets write directly to your OS keystore and never echo back in plaintext.
+      </div>
+      <button id="addCustomSidebarBtn" class="button button-outline" type="button" style="width:100%;height:30px;">
+        + Add Custom Endpoint
+      </button>
+      <button id="doneSidebarBtn" class="button button-secondary" type="button" style="width:100%;height:30px;">
+        Done &amp; Close Server
+      </button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div class="main-inner">
+      <header class="page-header">
+        <div>
+          <h1 class="page-title" id="sectionHeading">All Providers</h1>
+          <p class="page-subtitle" id="sectionSubheading">
+            Paste API keys, configure Unsloth / RunPod / custom endpoints, or mint an OpenRouter key via PKCE.
+          </p>
+        </div>
+        <div class="header-actions">
+          <button id="addCustomTopBtn" class="button button-outline" type="button">+ Add Endpoint</button>
+          <button id="verifyAllBtn" class="button button-outline" type="button">Test Configured</button>
+          <button id="doneTopBtn" class="button button-accent" type="button">Done</button>
+        </div>
+      </header>
+
+      <div id="groupsRoot"></div>
+    </div>
+  </main>
+</div>
+
+<div class="modal-overlay" id="customModal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-head" id="modalTitle">Add Custom Endpoint</div>
+    <div class="modal-body">
+      <div class="field-group">
+        <label for="custId">Provider Prefix (used in <code>--model &lt;id&gt;/&lt;model&gt;</code>)</label>
+        <input id="custId" class="plain-input" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. runpod-qwen or unsloth-box2">
+      </div>
+      <div class="field-group">
+        <label for="custName">Display Name</label>
+        <input id="custName" class="plain-input" type="text" autocomplete="off" placeholder="e.g. RunPod Qwen 72B">
+      </div>
+      <div class="field-group">
+        <label for="custUrl">Base URL</label>
+        <input id="custUrl" class="url-input" style="width:100%;" type="text" autocomplete="off" spellcheck="false" placeholder="https://api.runpod.ai/v2/abc123/openai/v1">
+      </div>
+      <div class="field-group">
+        <label for="custDialect">Wire Dialect</label>
+        <select id="custDialect" class="select-input">
+          <option value="openai">OpenAI-Compatible (/chat/completions)</option>
+          <option value="anthropic">Anthropic Messages (/messages)</option>
+          <option value="gemini">Google Gemini (generateContent)</option>
+        </select>
+      </div>
+      <div class="field-group">
+        <label for="custKey">API Key (stored in OS Keyring)</label>
+        <input id="custKey" class="key-input" style="width:100%;" type="text" autocomplete="off" spellcheck="false" placeholder="Paste API key (optional now, can paste later)">
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button id="cancelCustomBtn" class="button button-ghost" type="button">Cancel</button>
+      <button id="saveCustomBtn" class="button button-primary" type="button">Create Endpoint</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast-stack" id="toastStack"></div>
+
+<script>
+(() => {
+  const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+  const sessionToken = hashParams.get('token') || '';
+  let initialFocus = hashParams.get('focus') || '';
+  const oauthNotice = hashParams.get('oauth') || '';
+
+  const state = {
+    storageLabel: '',
+    providers: [],
+    filter: 'all',
+    query: '',
+    probes: {},
+    drafts: {},
+    urlDrafts: {},
+    editingUrl: {},
+    revealed: {},
+    busy: {}
+  };
+
+  const CATEGORY_TITLES = {
+    frontier: 'Frontier Models & Aggregators',
+    fast: 'Fast & Regional Providers',
+    local: 'Local, RunPod & Custom Endpoints',
+    tools: 'Web Search & Runvil Gateway'
+  };
+
+  function showToast(message, kind = 'info') {
+    const stack = document.getElementById('toastStack');
+    const el = document.createElement('div');
+    el.className = `toast toast--${kind}`;
+    const dot = document.createElement('span');
+    dot.className = 'toast-dot';
+    const text = document.createElement('div');
+    text.textContent = message;
+    el.appendChild(dot);
+    el.appendChild(text);
+    stack.prepend(el);
+    setTimeout(() => { el.remove(); }, 4200);
+  }
+
+  async function api(path, options = {}) {
+    const headers = Object.assign({
+      'X-Runvil-Token': sessionToken,
+      'Content-Type': 'application/json'
+    }, options.headers || {});
+    const res = await fetch(path, Object.assign({}, options, { headers }));
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    return data;
+  }
+
+  function isConfigured(p) {
+    return p.source !== 'unset';
+  }
+
+  function sourceBadge(p) {
+    const probe = state.probes[p.id];
+    if (probe && probe.status === 'invalid_credentials') {
+      return { cls: 'chip chip--bad', led: 'led led--red', label: 'Rejected (401/403)' };
+    }
+    if (p.source === 'env') {
+      return { cls: 'chip chip--env', led: 'led led--amber', label: 'Environment' };
+    }
+    if (p.source === 'keyring') {
+      return { cls: 'chip chip--ok', led: 'led led--green', label: 'OS Keyring' };
+    }
+    if (p.source === 'vault') {
+      return { cls: 'chip chip--ok', led: 'led led--green', label: 'Encrypted Vault' };
+    }
+    if (p.source === 'memory') {
+      return { cls: 'chip chip--ok', led: 'led led--green', label: 'Memory' };
+    }
+    return { cls: 'chip', led: 'led', label: 'Not set' };
+  }
+
+  function updateCounts() {
+    const all = state.providers.length;
+    const configured = state.providers.filter(isConfigured).length;
+    const frontier = state.providers.filter(p => p.category === 'frontier').length;
+    const fast = state.providers.filter(p => p.category === 'fast').length;
+    const local = state.providers.filter(p => p.category === 'local').length;
+    const tools = state.providers.filter(p => p.category === 'tools').length;
+    document.getElementById('count-all').textContent = String(all);
+    document.getElementById('count-configured').textContent = `${configured}/${all}`;
+    document.getElementById('count-frontier').textContent = String(frontier);
+    document.getElementById('count-fast').textContent = String(fast);
+    document.getElementById('count-local').textContent = String(local);
+    document.getElementById('count-tools').textContent = String(tools);
+    document.getElementById('storeLabel').textContent = state.storageLabel;
+  }
+
+  function matchesFilter(p) {
+    if (state.filter === 'configured' && !isConfigured(p)) return false;
+    if (['frontier', 'fast', 'local', 'tools'].includes(state.filter) && p.category !== state.filter) return false;
+    if (state.query) {
+      const q = state.query.toLowerCase();
+      const hay = `${p.id} ${p.display_name} ${p.key_env} ${p.url_env} ${p.effective_base_url}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  }
+
+  function render() {
+    updateCounts();
+    const root = document.getElementById('groupsRoot');
+    root.innerHTML = '';
+
+    const filtered = state.providers.filter(matchesFilter);
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'glass-card empty-state';
+      empty.textContent = 'No providers match your current filter.';
+      root.appendChild(empty);
+      return;
+    }
+
+    const categories = ['frontier', 'fast', 'local', 'tools'];
+    for (const cat of categories) {
+      const items = filtered.filter(p => p.category === cat);
+      if (items.length === 0) continue;
+
+      const section = document.createElement('section');
+      section.className = 'section-group';
+      const label = document.createElement('h2');
+      label.className = 'section-label';
+      label.textContent = CATEGORY_TITLES[cat] || cat;
+      section.appendChild(label);
+
+      const card = document.createElement('div');
+      card.className = 'glass-card';
+
+      for (const p of items) {
+        card.appendChild(renderProviderRow(p));
+      }
+      section.appendChild(card);
+      root.appendChild(section);
+    }
+
+    if (initialFocus) {
+      const targetEl = document.getElementById(`row-${initialFocus}`);
+      if (targetEl) {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const input = targetEl.querySelector('input.key-input');
+        if (input) input.focus();
+      }
+      initialFocus = '';
+    }
+  }
+
+  function renderProviderRow(p) {
+    const row = document.createElement('div');
+    row.className = 'provider-row' + (initialFocus === p.id ? ' focused-highlight' : '');
+    row.id = `row-${p.id}`;
+
+    const badge = sourceBadge(p);
+    const busy = Boolean(state.busy[p.id]);
+
+    const top = document.createElement('div');
+    top.className = 'row-top';
+
+    const ident = document.createElement('div');
+    ident.className = 'row-identity';
+    const led = document.createElement('span');
+    led.className = badge.led;
+    const title = document.createElement('span');
+    title.className = 'prov-title';
+    title.textContent = p.display_name;
+    const envCode = document.createElement('span');
+    envCode.className = 'prov-env';
+    envCode.textContent = p.key_env;
+    ident.append(led, title, envCode);
+
+    const right = document.createElement('div');
+    right.className = 'row-badges';
+
+    if (p.hint) {
+      const hintChip = document.createElement('span');
+      hintChip.className = 'chip chip-mono';
+      hintChip.textContent = p.hint;
+      right.appendChild(hintChip);
+    }
+
+    const srcChip = document.createElement('span');
+    srcChip.className = badge.cls;
+    srcChip.textContent = badge.label;
+    right.appendChild(srcChip);
+
+    if (p.supports_oauth) {
+      const oauthBtn = document.createElement('button');
+      oauthBtn.type = 'button';
+      oauthBtn.className = 'button button-primary';
+      oauthBtn.disabled = busy;
+      oauthBtn.textContent = 'Connect OpenRouter';
+      oauthBtn.addEventListener('click', () => startOpenRouterOAuth());
+      right.appendChild(oauthBtn);
+    }
+
+    const openLink = document.createElement('a');
+    openLink.className = 'button button-outline';
+    openLink.href = p.console_url;
+    openLink.target = '_blank';
+    openLink.rel = 'noopener noreferrer';
+    openLink.innerHTML = p.is_custom ? 'Open &#8599;' : 'Get Key &#8599;';
+    right.appendChild(openLink);
+
+    top.append(ident, right);
+    row.appendChild(top);
+
+    const alwaysShowUrl = p.category === 'local' || p.id === 'gateway';
+    const showUrlInput = alwaysShowUrl || Boolean(state.editingUrl[p.id]);
+
+    const sub = document.createElement('div');
+    sub.className = 'row-sub';
+    if (p.is_custom) {
+      sub.innerHTML = `<span>Prefix: <code>--model ${escapeHtml(p.id)}/&lt;model&gt;</code></span><span>Override: <code>${escapeHtml(p.url_env)}</code></span>`;
+    } else {
+      sub.innerHTML = `<span>Endpoint: <code>${escapeHtml(p.effective_base_url)}</code></span><span>Override: <code>${escapeHtml(p.url_env)}</code></span>`;
+      if (!alwaysShowUrl) {
+        const editUrlBtn = document.createElement('button');
+        editUrlBtn.type = 'button';
+        editUrlBtn.className = 'button button-ghost';
+        editUrlBtn.style.height = '20px';
+        editUrlBtn.style.paddingInline = '6px';
+        editUrlBtn.textContent = showUrlInput ? 'Hide URL' : 'Edit URL';
+        editUrlBtn.addEventListener('click', () => {
+          state.editingUrl[p.id] = !state.editingUrl[p.id];
+          render();
+        });
+        sub.appendChild(editUrlBtn);
+      }
+    }
+    row.appendChild(sub);
+
+    if (showUrlInput) {
+      const urlWrap = document.createElement('div');
+      urlWrap.className = 'url-row';
+      const urlLbl = document.createElement('span');
+      urlLbl.className = 'url-label';
+      urlLbl.textContent = 'Base URL';
+      const urlIn = document.createElement('input');
+      urlIn.type = 'text';
+      urlIn.autocomplete = 'off';
+      urlIn.spellcheck = false;
+      urlIn.className = 'url-input';
+      urlIn.placeholder = p.id === 'runpod'
+        ? 'https://api.runpod.ai/v2/<ENDPOINT_ID>/openai/v1'
+        : p.effective_base_url;
+      urlIn.value = state.urlDrafts[p.id] !== undefined ? state.urlDrafts[p.id] : p.effective_base_url;
+      urlIn.disabled = busy;
+      urlIn.addEventListener('input', (e) => {
+        state.urlDrafts[p.id] = e.target.value;
+      });
+      urlWrap.append(urlLbl, urlIn);
+      row.appendChild(urlWrap);
+    }
+
+    const controls = document.createElement('div');
+    controls.className = 'row-controls';
+
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    input.className = 'key-input' + (state.revealed[p.id] ? ' revealed' : '');
+    input.placeholder = p.hint
+      ? `Replace stored key (${p.key_prefix || 'paste new key'}...)`
+      : `Paste ${p.key_env}${p.key_prefix ? ' (' + p.key_prefix + '...)' : ''}`;
+    input.value = state.drafts[p.id] || '';
+    input.disabled = busy;
+    input.addEventListener('input', (e) => {
+      state.drafts[p.id] = e.target.value;
+    });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && (input.value.trim() || state.urlDrafts[p.id] !== undefined)) {
+        saveKey(p.id);
+      }
+    });
+
+    const revealBtn = document.createElement('button');
+    revealBtn.type = 'button';
+    revealBtn.className = 'button button-ghost';
+    revealBtn.textContent = state.revealed[p.id] ? 'Hide' : 'Show';
+    revealBtn.addEventListener('click', () => {
+      state.revealed[p.id] = !state.revealed[p.id];
+      render();
+    });
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'button button-accent';
+    saveBtn.disabled = busy;
+    saveBtn.textContent = busy ? 'Saving...' : 'Save';
+    saveBtn.addEventListener('click', () => saveKey(p.id));
+
+    const testBtn = document.createElement('button');
+    testBtn.type = 'button';
+    testBtn.className = 'button button-secondary';
+    testBtn.disabled = busy || (!isConfigured(p) && !(state.drafts[p.id] || '').trim());
+    testBtn.textContent = 'Test';
+    testBtn.addEventListener('click', () => testKey(p.id));
+
+    controls.append(input, revealBtn, saveBtn, testBtn);
+
+    if (p.is_custom || (p.source !== 'unset' && p.source !== 'env')) {
+      const rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.className = 'button button-danger';
+      rmBtn.disabled = busy;
+      rmBtn.textContent = p.is_custom ? 'Delete' : 'Remove';
+      rmBtn.addEventListener('click', () => removeKey(p.id, p.display_name));
+      controls.appendChild(rmBtn);
+    }
+
+    row.appendChild(controls);
+
+    const probe = state.probes[p.id];
+    if (probe) {
+      const msg = document.createElement('div');
+      const ok = probe.status === 'valid' || probe.status === 'valid_rate_limited';
+      msg.className = 'probe-msg ' + (ok ? 'probe-msg--ok' : 'probe-msg--err');
+      msg.textContent = probe.message;
+      row.appendChild(msg);
+    }
+
+    return row;
+  }
+
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  async function refreshStatus() {
+    const res = await api('/api/status', { method: 'GET' });
+    state.storageLabel = res.storage_label;
+    state.providers = res.providers;
+    if (!initialFocus && res.focus) {
+      initialFocus = res.focus;
+    }
+    render();
+  }
+
+  async function saveKey(id) {
+    const raw = (state.drafts[id] || '').trim();
+    const urlDraft = state.urlDrafts[id];
+    if (!raw && urlDraft === undefined) {
+      showToast('Paste an API key or edit Base URL before clicking Save.', 'error');
+      return;
+    }
+    state.busy[id] = true;
+    render();
+    try {
+      const payload = { verify: Boolean(raw) };
+      if (raw) payload.value = raw;
+      if (urlDraft !== undefined) payload.base_url = urlDraft;
+      const res = await api(`/api/credentials/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload)
+      });
+      state.drafts[id] = '';
+      delete state.urlDrafts[id];
+      if (res.verify) {
+        state.probes[id] = res.verify;
+      }
+      await refreshStatus();
+      const ok = !res.verify || res.verify.status === 'valid' || res.verify.status === 'valid_rate_limited';
+      showToast(
+        ok ? `Saved ${res.status.display_name} to ${res.stored_in}.` : `Saved ${res.status.display_name}, though verification failed.`,
+        ok ? 'success' : 'error'
+      );
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      state.busy[id] = false;
+      render();
+    }
+  }
+
+  async function removeKey(id, displayName) {
+    state.busy[id] = true;
+    render();
+    try {
+      await api(`/api/credentials/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      delete state.probes[id];
+      delete state.urlDrafts[id];
+      await refreshStatus();
+      showToast(`Removed ${displayName || id}.`, 'info');
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      state.busy[id] = false;
+      render();
+    }
+  }
+
+  async function testKey(id) {
+    const candidate = (state.drafts[id] || '').trim();
+    const urlDraft = state.urlDrafts[id];
+    state.busy[id] = true;
+    render();
+    try {
+      const payload = {};
+      if (candidate) payload.value = candidate;
+      if (urlDraft !== undefined && urlDraft.trim()) payload.base_url = urlDraft.trim();
+      const res = await api(`/api/credentials/${encodeURIComponent(id)}/verify`, {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      });
+      state.probes[id] = res;
+      const ok = res.status === 'valid' || res.status === 'valid_rate_limited';
+      showToast(res.message, ok ? 'success' : 'error');
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      state.busy[id] = false;
+      render();
+    }
+  }
+
+  async function verifyAllConfigured() {
+    const targets = state.providers.filter(isConfigured);
+    if (targets.length === 0) {
+      showToast('No configured credentials to test yet.', 'info');
+      return;
+    }
+    showToast(`Testing ${targets.length} configured credential(s)...`, 'info');
+    await Promise.all(targets.map(p => testKey(p.id)));
+  }
+
+  async function startOpenRouterOAuth() {
+    try {
+      const res = await api('/api/oauth/openrouter/start', { method: 'POST', body: '{}' });
+      window.location.href = res.authorize_url;
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function closeServer() {
+    try {
+      await api('/api/done', { method: 'POST', body: '{}' });
+    } catch (_) {}
+    document.body.innerHTML = '<div style="display:grid;place-items:center;height:100vh;color:#F0F0F0BD;font-family:sans-serif;">Credentials saved. You can close this browser tab and return to your terminal.</div>';
+    window.close();
+  }
+
+  document.getElementById('navList').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-filter]');
+    if (!btn) return;
+    state.filter = btn.dataset.filter;
+    for (const item of document.querySelectorAll('#navList .nav-item')) {
+      item.classList.toggle('active', item === btn);
+    }
+    document.getElementById('sectionHeading').textContent = btn.querySelector('span').textContent;
+    render();
+  });
+
+  const searchInput = document.getElementById('searchInput');
+  searchInput.addEventListener('input', (e) => {
+    state.query = e.target.value.trim();
+    render();
+  });
+  window.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      searchInput.focus();
+      searchInput.select();
+    }
+  });
+
+  function openCustomModal() {
+    document.getElementById('custId').value = '';
+    document.getElementById('custName').value = '';
+    document.getElementById('custUrl').value = '';
+    document.getElementById('custKey').value = '';
+    document.getElementById('custDialect').value = 'openai';
+    document.getElementById('customModal').hidden = false;
+    document.getElementById('custId').focus();
+  }
+
+  function closeCustomModal() {
+    document.getElementById('customModal').hidden = true;
+  }
+
+  async function submitCustomModal() {
+    const id = document.getElementById('custId').value.trim();
+    const display_name = document.getElementById('custName').value.trim();
+    const base_url = document.getElementById('custUrl').value.trim();
+    const dialect = document.getElementById('custDialect').value;
+    const value = document.getElementById('custKey').value.trim();
+    if (!id || !base_url) {
+      showToast('Provider Prefix and Base URL are required.', 'error');
+      return;
+    }
+    try {
+      const res = await api('/api/custom-endpoints', {
+        method: 'POST',
+        body: JSON.stringify({
+          id,
+          display_name,
+          base_url,
+          dialect,
+          value: value || null,
+          verify: Boolean(value)
+        })
+      });
+      if (res.verify) {
+        state.probes[res.status.id] = res.verify;
+      }
+      closeCustomModal();
+      initialFocus = res.status.id;
+      await refreshStatus();
+      showToast(`Created custom endpoint '${res.status.id}' (--model ${res.status.id}/<model>).`, 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  document.getElementById('addCustomTopBtn').addEventListener('click', openCustomModal);
+  document.getElementById('addCustomSidebarBtn').addEventListener('click', openCustomModal);
+  document.getElementById('cancelCustomBtn').addEventListener('click', closeCustomModal);
+  document.getElementById('saveCustomBtn').addEventListener('click', submitCustomModal);
+  document.getElementById('customModal').addEventListener('click', (e) => {
+    if (e.target.id === 'customModal') closeCustomModal();
+  });
+
+  document.getElementById('verifyAllBtn').addEventListener('click', verifyAllConfigured);
+  document.getElementById('doneTopBtn').addEventListener('click', closeServer);
+  document.getElementById('doneSidebarBtn').addEventListener('click', closeServer);
+
+  if (oauthNotice === 'openrouter_ok') {
+    showToast('Minted and saved OpenRouter API key via PKCE.', 'success');
+  } else if (oauthNotice === 'openrouter_err') {
+    showToast('OpenRouter PKCE authorization failed.', 'error');
+  }
+
+  refreshStatus().catch(err => showToast(err.message, 'error'));
+})();
+</script>
+</body>
+</html>

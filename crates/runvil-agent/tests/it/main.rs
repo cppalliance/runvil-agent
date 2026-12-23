@@ -9,6 +9,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod auth_and_credentials;
 mod check_and_run;
 mod journal_and_inspect;
 mod providers_and_gateway;
