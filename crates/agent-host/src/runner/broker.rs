@@ -1,4 +1,5 @@
-//! Model, Gateway, direct-provider, and Brave Search broker resolution.
+//! Model, Gateway, multi-provider direct broker, key-scoped rate-pacer
+//! sharing, and Brave Search broker resolution.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -12,9 +13,14 @@ use harness_client::{
 };
 use runvil::effect::Round;
 use runvil::harness::{InferenceBroker, OfflineBroker, PieceSink};
-use runvil::model::{Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, ModelId};
+use runvil::model::{
+    Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, ModelId, ModelInfo,
+    ModelRole,
+};
 use runvil::{BoxFuture, Error, ErrorCode, ErrorFact, ToolInfo};
 use runvil_client::{Gateway, GatewayClient, GatewayEndpoint, SecretString, with_fact};
+use sha2::{Digest as _, Sha256};
+use url::Url;
 
 use crate::redact::Redactor;
 
@@ -40,13 +46,15 @@ pub struct CustomProviderSpec {
     pub key_env: String,
 }
 
-/// Model routing and web-search configuration supplied by the caller.
+/// Model routing, role bindings, and web-search configuration supplied by the caller.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModelOptions {
     /// Run with [`OfflineBroker`] (zero model calls).
     pub offline: bool,
     /// Explicit `--model` override (`<provider>/<model>` or gateway model id).
     pub model: Option<String>,
+    /// Per-role model overrides (`role_name -> <provider>/<model>` or gateway model).
+    pub role_models: BTreeMap<String, String>,
     /// Explicit `--gateway-url` override.
     pub gateway_url: Option<String>,
     /// Explicit `--gateway-key` bearer token override.
@@ -67,13 +75,22 @@ pub struct ModelOptions {
 struct ConfiguredGatewayBroker(GatewayClient);
 
 #[derive(Debug)]
-struct AttributedDirectBroker {
-    inner: DirectBroker,
+struct DirectEntry {
+    broker: DirectBroker,
     key_env: String,
     slug: String,
 }
 
-impl AttributedDirectBroker {
+/// Multi-provider direct broker routing each `Chat` round to its bound
+/// `<provider>/<model>` client while sharing `TokenRatePacer` across identical
+/// `(service_host, sha256(api_key))` credentials and isolating distinct keys.
+#[derive(Debug)]
+struct CompositeDirectBroker {
+    by_model: BTreeMap<ModelId, DirectEntry>,
+    by_server: BTreeMap<String, ModelId>,
+}
+
+impl CompositeDirectBroker {
     fn tag_error(error: Error, key_env: &str, slug: &str) -> Error {
         if error.code == ErrorCode::Unavailable
             && error.message.contains("did not accept the credentials")
@@ -84,21 +101,39 @@ impl AttributedDirectBroker {
         }
         error
     }
+
+    fn lookup(&self, id: &ModelId) -> Option<&DirectEntry> {
+        self.by_model.get(id).or_else(|| {
+            self.by_server
+                .get(id.server())
+                .and_then(|k| self.by_model.get(k))
+        })
+    }
 }
 
-impl InferenceBroker for AttributedDirectBroker {
+impl InferenceBroker for CompositeDirectBroker {
     fn models(&self) -> BoxFuture<'static, Result<ModelCatalog, Error>> {
-        let fut = self.inner.models();
-        let key_env = self.key_env.clone();
-        let slug = self.slug.clone();
+        let futs: Vec<_> = self
+            .by_model
+            .values()
+            .map(|entry| entry.broker.models())
+            .collect();
         Box::pin(async move {
-            fut.await
-                .map_err(|err| Self::tag_error(err, &key_env, &slug))
+            let mut infos: Vec<ModelInfo> = Vec::with_capacity(futs.len());
+            for fut in futs {
+                let sub = fut.await?;
+                for info in sub.models() {
+                    if !infos.iter().any(|existing| existing.id() == info.id()) {
+                        infos.push(info.clone());
+                    }
+                }
+            }
+            ModelCatalog::new(infos)
         })
     }
 
     fn supports_streaming(&self) -> bool {
-        self.inner.supports_streaming()
+        true
     }
 
     fn chat(
@@ -110,11 +145,20 @@ impl InferenceBroker for AttributedDirectBroker {
         round: Round,
         on_piece: Option<PieceSink>,
     ) -> BoxFuture<'static, Result<Box<Completion>, Error>> {
-        let fut = self
-            .inner
+        let Some(entry) = self.lookup(binding.id()) else {
+            let label = format!("{}/{}", binding.id().server(), binding.id().name());
+            return Box::pin(async move {
+                Err(Error::specific(
+                    ErrorCode::Unavailable,
+                    format!("no direct provider client configured for `{label}`"),
+                ))
+            });
+        };
+        let fut = entry
+            .broker
             .chat(binding, messages, tools, options, round, on_piece);
-        let key_env = self.key_env.clone();
-        let slug = self.slug.clone();
+        let key_env = entry.key_env.clone();
+        let slug = entry.slug.clone();
         Box::pin(async move {
             fut.await
                 .map_err(|err| Self::tag_error(err, &key_env, &slug))
@@ -125,6 +169,7 @@ impl InferenceBroker for AttributedDirectBroker {
 pub(super) struct BrokerResolution {
     pub(super) broker: Arc<dyn InferenceBroker>,
     pub(super) selected_model: Option<ModelId>,
+    pub(super) role_models: BTreeMap<ModelRole, ModelId>,
     pub(super) gateway_url: Option<String>,
 }
 
@@ -165,50 +210,40 @@ pub(super) async fn resolve_broker(
         .is_some_and(|value| !value.is_empty())
         || non_empty_env("RUNVIL_GATEWAY_URL").is_some();
 
+    let parsed_roles = parse_role_entries(&options.role_models)?;
+
     if options.offline {
         let selected_model = raw_model.map(ModelId::gateway).transpose()?;
+        let mut gw_roles = BTreeMap::new();
+        for (role, raw) in parsed_roles {
+            gw_roles.insert(role, ModelId::gateway(raw)?);
+        }
         return Ok(BrokerResolution {
             broker: Arc::new(OfflineBroker) as Arc<dyn InferenceBroker>,
             selected_model,
+            role_models: gw_roles,
             gateway_url: None,
         });
     }
 
-    if !explicit_gateway_url && let Some(slug) = raw_model.as_deref() {
-        if let Some((spec, upstream)) = harness_client::resolve_model_slug(slug) {
-            let (client, resolved_url) = resolve_direct_provider(
-                spec,
-                upstream,
-                slug,
-                &options.provider_keys,
-                &options.provider_urls,
-                redactor,
-            )?;
-            if let Some(resource) =
-                resolve_brave_web_search(options.brave_key.as_deref(), search_rps, redactor)?
-            {
-                let _ = web_search_cell.set(resource);
-            }
-            let model_id = client.model_id().clone();
-            return Ok(BrokerResolution {
-                broker: Arc::new(AttributedDirectBroker {
-                    inner: DirectBroker::new(client),
-                    key_env: spec.key_env.to_owned(),
-                    slug: slug.to_owned(),
-                }),
-                selected_model: Some(model_id),
-                gateway_url: Some(resolved_url),
-            });
-        }
-
-        if let Some(extra_res) =
-            resolve_extra_direct_provider(slug, options, search_rps, web_search_cell, redactor)?
-        {
-            return Ok(extra_res);
-        }
+    if !explicit_gateway_url
+        && let Some(direct_res) = resolve_direct_composite(
+            raw_model.as_deref(),
+            &parsed_roles,
+            options,
+            search_rps,
+            web_search_cell,
+            redactor,
+        )?
+    {
+        return Ok(direct_res);
     }
 
     let selected_model = raw_model.map(ModelId::gateway).transpose()?;
+    let mut gw_roles = BTreeMap::new();
+    for (role, raw) in parsed_roles {
+        gw_roles.insert(role, ModelId::gateway(raw)?);
+    }
     let gateway = resolve_gateway(
         options.gateway_url.as_deref(),
         options.gateway_key.as_deref(),
@@ -229,106 +264,183 @@ pub(super) async fn resolve_broker(
     Ok(BrokerResolution {
         broker: Arc::new(ConfiguredGatewayBroker(client)),
         selected_model,
+        role_models: gw_roles,
         gateway_url: Some(url),
     })
 }
 
-pub(super) fn resolve_direct_provider(
-    spec: &'static ProviderSpec,
-    upstream: &str,
-    slug: &str,
-    provider_keys: &BTreeMap<String, String>,
-    provider_urls: &BTreeMap<String, String>,
-    redactor: &mut Redactor,
-) -> Result<(DirectClient, String), Error> {
-    let raw_key = non_empty_env(spec.key_env).or_else(|| {
-        provider_keys
-            .get(spec.key_env)
-            .filter(|val| !val.is_empty())
-            .cloned()
-    });
-    let Some(raw_key) = raw_key else {
-        let err = Error::setup(
-            "provider_auth",
-            format!(
-                "direct provider model `{slug}` requires `{}` in the environment or credential store",
-                spec.key_env
-            ),
-        )
-        .with_prose("The model backend credentials are not configured.");
-        let err = with_fact(err, ErrorFact::Name, spec.key_env);
-        return Err(with_fact(err, ErrorFact::Path, slug));
-    };
-    let secret = SecretString::new(raw_key).map_err(|err| {
-        let err = with_fact(err, ErrorFact::Name, spec.key_env);
-        with_fact(err, ErrorFact::Reason, "provider_empty_key")
-    })?;
-    redactor.add_secret(secret.expose_secret());
-    let base_url = provider_urls
-        .get(spec.name)
-        .filter(|val| !val.is_empty())
-        .map_or(spec.base_url, String::as_str);
-    let client = DirectClient::with_endpoint(spec.name, spec.dialect, base_url, upstream, secret)
-        .map(|client| client.with_request_limits(MODEL_RECEIVE_TIMEOUT, MODEL_MAX_RESPONSE_BYTES))
-        .map_err(|err| with_fact(err, ErrorFact::Reason, "provider_config"))?;
-    Ok((client, base_url.to_owned()))
+fn parse_role_entries(
+    raw_roles: &BTreeMap<String, String>,
+) -> Result<Vec<(ModelRole, String)>, Error> {
+    let mut out = Vec::with_capacity(raw_roles.len());
+    for (role_str, target) in raw_roles {
+        let trimmed_target = target.trim();
+        if trimmed_target.is_empty() {
+            continue;
+        }
+        let Some(role) = ModelRole::ALL
+            .into_iter()
+            .find(|r| r.as_str().eq_ignore_ascii_case(role_str.trim()))
+        else {
+            let err = Error::setup(
+                "provider_config",
+                format!(
+                    "unknown model role `{role_str}` (expected default, strong, small, fast, or creative)"
+                ),
+            )
+            .with_prose(ErrorCode::InvalidValue.prose());
+            return Err(with_fact(err, ErrorFact::Reason, "provider_config"));
+        };
+        out.push((role, trimmed_target.to_owned()));
+    }
+    Ok(out)
 }
 
-fn resolve_extra_direct_provider(
-    slug: &str,
+fn resolve_direct_composite(
+    raw_model: Option<&str>,
+    parsed_roles: &[(ModelRole, String)],
     options: &ModelOptions,
     search_rps: Option<f64>,
     web_search_cell: &OnceLock<WebSearchResource>,
     redactor: &mut Redactor,
 ) -> Result<Option<BrokerResolution>, Error> {
-    let Some((prefix, rest)) = slug.trim().split_once('/') else {
-        return Ok(None);
-    };
-    let upstream_raw = rest.trim();
-    if upstream_raw.is_empty() {
+    let primary_is_direct = raw_model.is_some_and(|s| is_direct_slug(s, options));
+    let any_role_is_direct = parsed_roles.iter().any(|(_, s)| is_direct_slug(s, options));
+    if !primary_is_direct && !any_role_is_direct {
         return Ok(None);
     }
-    let canonical_prefix = match prefix.trim().to_ascii_lowercase().as_str() {
-        "unsloth-studio" | "unsloth-desktop" => "unsloth",
-        other => {
-            return resolve_matched_extra(
-                other,
-                upstream_raw,
-                slug,
-                options,
-                search_rps,
-                web_search_cell,
-                redactor,
-            );
+
+    let mut pacer_leaders: BTreeMap<(String, [u8; 32]), DirectClient> = BTreeMap::new();
+    let mut by_model: BTreeMap<ModelId, DirectEntry> = BTreeMap::new();
+    let mut by_server: BTreeMap<String, ModelId> = BTreeMap::new();
+    let mut first_url: Option<String> = None;
+
+    let mut register_slug = |slug: &str| -> Result<ModelId, Error> {
+        let mut built = build_single_direct_client(slug, options, redactor)?;
+        if let Some(leader) = pacer_leaders.get(&built.pacer_key) {
+            built.client = built.client.share_pacer_from(leader);
+        } else {
+            pacer_leaders.insert(built.pacer_key, built.client.clone());
         }
+        if first_url.is_none() {
+            first_url = Some(built.url);
+        }
+        let id = built.client.model_id().clone();
+        by_server
+            .entry(id.server().to_owned())
+            .or_insert_with(|| id.clone());
+        by_model.entry(id.clone()).or_insert_with(|| DirectEntry {
+            broker: DirectBroker::new(built.client),
+            key_env: built.key_env,
+            slug: slug.to_owned(),
+        });
+        Ok(id)
     };
-    resolve_matched_extra(
-        canonical_prefix,
-        upstream_raw,
-        slug,
-        options,
-        search_rps,
-        web_search_cell,
-        redactor,
-    )
+
+    let selected_model = match raw_model {
+        Some(slug) => Some(register_slug(slug)?),
+        None => None,
+    };
+
+    let mut role_models = BTreeMap::new();
+    for (role, slug) in parsed_roles {
+        let id = register_slug(slug)?;
+        role_models.insert(*role, id);
+    }
+
+    if let Some(resource) =
+        resolve_brave_web_search(options.brave_key.as_deref(), search_rps, redactor)?
+    {
+        let _ = web_search_cell.set(resource);
+    }
+
+    Ok(Some(BrokerResolution {
+        broker: Arc::new(CompositeDirectBroker {
+            by_model,
+            by_server,
+        }),
+        selected_model,
+        role_models,
+        gateway_url: first_url,
+    }))
 }
 
-fn resolve_matched_extra(
-    provider_id: &str,
-    upstream_raw: &str,
+fn is_direct_slug(slug: &str, options: &ModelOptions) -> bool {
+    if harness_client::resolve_model_slug(slug).is_some() {
+        return true;
+    }
+    let Some((prefix, rest)) = slug.trim().split_once('/') else {
+        return false;
+    };
+    if rest.trim().is_empty() {
+        return false;
+    }
+    let canonical = match prefix.trim().to_ascii_lowercase().as_str() {
+        "unsloth-studio" | "unsloth-desktop" => String::from("unsloth"),
+        other => other.to_owned(),
+    };
+    options
+        .extra_providers
+        .iter()
+        .any(|p| p.id.eq_ignore_ascii_case(&canonical))
+}
+
+struct BuiltDirectClient {
+    client: DirectClient,
+    url: String,
+    key_env: String,
+    pacer_key: (String, [u8; 32]),
+}
+
+fn build_single_direct_client(
     slug: &str,
     options: &ModelOptions,
-    search_rps: Option<f64>,
-    web_search_cell: &OnceLock<WebSearchResource>,
     redactor: &mut Redactor,
-) -> Result<Option<BrokerResolution>, Error> {
+) -> Result<BuiltDirectClient, Error> {
+    if let Some((spec, upstream)) = harness_client::resolve_model_slug(slug) {
+        let (client, url, key_hash) = resolve_direct_provider(
+            spec,
+            upstream,
+            slug,
+            &options.provider_keys,
+            &options.provider_urls,
+            redactor,
+        )?;
+        let scope = pacer_host_scope(&url, spec.name);
+        return Ok(BuiltDirectClient {
+            client,
+            url,
+            key_env: spec.key_env.to_owned(),
+            pacer_key: (scope, key_hash),
+        });
+    }
+
+    let Some((prefix, rest)) = slug.trim().split_once('/') else {
+        let err = Error::setup(
+            "provider_config",
+            format!("expected `<provider>/<model>` direct model slug, got `{slug}`"),
+        )
+        .with_prose(ErrorCode::InvalidValue.prose());
+        return Err(with_fact(err, ErrorFact::Reason, "provider_config"));
+    };
+    let upstream_raw = rest.trim();
+    let canonical = match prefix.trim().to_ascii_lowercase().as_str() {
+        "unsloth-studio" | "unsloth-desktop" => String::from("unsloth"),
+        other => other.to_owned(),
+    };
     let Some(extra) = options
         .extra_providers
         .iter()
-        .find(|item| item.id.eq_ignore_ascii_case(provider_id))
+        .find(|item| item.id.eq_ignore_ascii_case(&canonical))
     else {
-        return Ok(None);
+        let err = Error::setup(
+            "provider_config",
+            format!("unknown direct provider `{prefix}` in `{slug}`"),
+        )
+        .with_prose(ErrorCode::InvalidValue.prose());
+        return Err(with_fact(err, ErrorFact::Reason, "provider_config"));
     };
+
     let raw_key = non_empty_env(&extra.key_env).or_else(|| {
         options
             .provider_keys
@@ -348,6 +460,7 @@ fn resolve_matched_extra(
         let err = with_fact(err, ErrorFact::Name, extra.key_env.as_str());
         return Err(with_fact(err, ErrorFact::Path, slug));
     };
+    let key_hash: [u8; 32] = Sha256::digest(raw_key.as_bytes()).into();
     let secret = SecretString::new(raw_key).map_err(|err| {
         let err = with_fact(err, ErrorFact::Name, extra.key_env.as_str());
         with_fact(err, ErrorFact::Reason, "provider_empty_key")
@@ -363,22 +476,72 @@ fn resolve_matched_extra(
     let client = DirectClient::with_endpoint(&extra.id, dialect, &base_url, upstream_model, secret)
         .map(|c| c.with_request_limits(MODEL_RECEIVE_TIMEOUT, MODEL_MAX_RESPONSE_BYTES))
         .map_err(|err| with_fact(err, ErrorFact::Reason, "provider_config"))?;
+    let scope = pacer_host_scope(&base_url, &extra.id);
+    Ok(BuiltDirectClient {
+        client,
+        url: base_url,
+        key_env: extra.key_env.clone(),
+        pacer_key: (scope, key_hash),
+    })
+}
 
-    if let Some(resource) =
-        resolve_brave_web_search(options.brave_key.as_deref(), search_rps, redactor)?
-    {
-        let _ = web_search_cell.set(resource);
+fn pacer_host_scope(base_url: &str, fallback_provider: &str) -> String {
+    let Ok(parsed) = Url::parse(base_url) else {
+        return fallback_provider.to_owned();
+    };
+    let Some(host) = parsed.host_str() else {
+        return fallback_provider.to_owned();
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower.ends_with(".api.runpod.ai") {
+        return String::from("api.runpod.ai");
     }
-    let model_id = client.model_id().clone();
-    Ok(Some(BrokerResolution {
-        broker: Arc::new(AttributedDirectBroker {
-            inner: DirectBroker::new(client),
-            key_env: extra.key_env.clone(),
-            slug: slug.to_owned(),
-        }),
-        selected_model: Some(model_id),
-        gateway_url: Some(base_url),
-    }))
+    match parsed.port() {
+        Some(port) => format!("{lower}:{port}"),
+        None => lower,
+    }
+}
+
+pub(super) fn resolve_direct_provider(
+    spec: &'static ProviderSpec,
+    upstream: &str,
+    slug: &str,
+    provider_keys: &BTreeMap<String, String>,
+    provider_urls: &BTreeMap<String, String>,
+    redactor: &mut Redactor,
+) -> Result<(DirectClient, String, [u8; 32]), Error> {
+    let raw_key = non_empty_env(spec.key_env).or_else(|| {
+        provider_keys
+            .get(spec.key_env)
+            .filter(|val| !val.is_empty())
+            .cloned()
+    });
+    let Some(raw_key) = raw_key else {
+        let err = Error::setup(
+            "provider_auth",
+            format!(
+                "direct provider model `{slug}` requires `{}` in the environment or credential store",
+                spec.key_env
+            ),
+        )
+        .with_prose("The model backend credentials are not configured.");
+        let err = with_fact(err, ErrorFact::Name, spec.key_env);
+        return Err(with_fact(err, ErrorFact::Path, slug));
+    };
+    let key_hash: [u8; 32] = Sha256::digest(raw_key.as_bytes()).into();
+    let secret = SecretString::new(raw_key).map_err(|err| {
+        let err = with_fact(err, ErrorFact::Name, spec.key_env);
+        with_fact(err, ErrorFact::Reason, "provider_empty_key")
+    })?;
+    redactor.add_secret(secret.expose_secret());
+    let base_url = provider_urls
+        .get(spec.name)
+        .filter(|val| !val.is_empty())
+        .map_or(spec.base_url, String::as_str);
+    let client = DirectClient::with_endpoint(spec.name, spec.dialect, base_url, upstream, secret)
+        .map(|client| client.with_request_limits(MODEL_RECEIVE_TIMEOUT, MODEL_MAX_RESPONSE_BYTES))
+        .map_err(|err| with_fact(err, ErrorFact::Reason, "provider_config"))?;
+    Ok((client, base_url.to_owned(), key_hash))
 }
 
 fn resolve_extra_url_and_model<'a>(

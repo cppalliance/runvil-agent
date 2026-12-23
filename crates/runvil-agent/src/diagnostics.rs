@@ -28,7 +28,7 @@ pub(crate) enum ErrorFormat {
     Json,
 }
 
-/// Closed set of process exit codes documented in `CLI.md`.
+/// Closed set of process exit codes documented in `docs/cli.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum ExitKind {

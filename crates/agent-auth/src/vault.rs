@@ -50,10 +50,6 @@ impl Vault {
         Self { dir }
     }
 
-    pub(crate) fn dir(&self) -> &Path {
-        &self.dir
-    }
-
     pub(crate) fn key_path(&self) -> PathBuf {
         self.dir.join(KEY_FILE_NAME)
     }
@@ -63,6 +59,15 @@ impl Vault {
     }
 
     pub(crate) fn get(&self, account: &str) -> Result<Option<String>, AuthError> {
+        let Some(bytes) = self.get_bytes(account)? else {
+            return Ok(None);
+        };
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| AuthError::VaultDamaged(format!("non-UTF-8 secret in `{account}`")))
+    }
+
+    pub(crate) fn get_bytes(&self, account: &str) -> Result<Option<Vec<u8>>, AuthError> {
         let vault_path = self.vault_path();
         if !vault_path.exists() {
             return Ok(None);
@@ -76,10 +81,14 @@ impl Vault {
                 "missing `{KEY_FILE_NAME}` needed to decrypt `{account}`"
             )));
         };
-        open_record(&master_key, record).map(Some)
+        open_record_bytes(&master_key, record).map(Some)
     }
 
     pub(crate) fn set(&self, account: &str, secret: &str) -> Result<(), AuthError> {
+        self.set_bytes(account, secret.as_bytes())
+    }
+
+    pub(crate) fn set_bytes(&self, account: &str, secret: &[u8]) -> Result<(), AuthError> {
         ensure_private_dir(&self.dir)?;
         let vault_path = self.vault_path();
         let mut doc = if vault_path.exists() {
@@ -88,7 +97,7 @@ impl Vault {
             VaultDocument::default()
         };
         let master_key = self.load_or_create_key()?;
-        let sealed = seal_record(&master_key, account, secret)?;
+        let sealed = seal_record_bytes(&master_key, account, secret)?;
         if let Some(existing) = doc.key.iter_mut().find(|item| item.account == account) {
             *existing = sealed;
         } else {
@@ -179,10 +188,10 @@ impl Vault {
     }
 }
 
-fn seal_record(
+fn seal_record_bytes(
     master_key: &[u8; KEY_LEN],
     account: &str,
-    secret: &str,
+    secret: &[u8],
 ) -> Result<SealedRecord, AuthError> {
     let mut nonce_bytes = [0_u8; NONCE_LEN];
     fill_random(&mut nonce_bytes)?;
@@ -190,7 +199,7 @@ fn seal_record(
         .map_err(|_| AuthError::Encrypt(String::from("invalid AES-256-GCM key length")))?;
     let key = LessSafeKey::new(unbound);
     let nonce = Nonce::assume_unique_for_key(nonce_bytes);
-    let mut in_out = secret.as_bytes().to_vec();
+    let mut in_out = secret.to_vec();
     key.seal_in_place_append_tag(nonce, Aad::from(account.as_bytes()), &mut in_out)
         .map_err(|_| AuthError::Encrypt(String::from("AES-256-GCM seal failed")))?;
     Ok(SealedRecord {
@@ -201,7 +210,10 @@ fn seal_record(
     })
 }
 
-fn open_record(master_key: &[u8; KEY_LEN], record: &SealedRecord) -> Result<String, AuthError> {
+fn open_record_bytes(
+    master_key: &[u8; KEY_LEN],
+    record: &SealedRecord,
+) -> Result<Vec<u8>, AuthError> {
     if record.version != FORMAT_VERSION {
         return Err(AuthError::VaultDamaged(format!(
             "unsupported vault version {} on `{}`",
@@ -232,9 +244,7 @@ fn open_record(master_key: &[u8; KEY_LEN], record: &SealedRecord) -> Result<Stri
                 record.account
             ))
         })?;
-    std::str::from_utf8(plaintext)
-        .map(str::to_owned)
-        .map_err(|_| AuthError::VaultDamaged(format!("non-UTF-8 secret in `{}`", record.account)))
+    Ok(plaintext.to_vec())
 }
 
 fn parse_master_key(raw: &str, path: &Path) -> Result<[u8; KEY_LEN], AuthError> {

@@ -321,6 +321,140 @@ fn multiple_custom_endpoints_and_unsloth_route_live_completions_from_store() {
     sse_server_2.stop();
 }
 
+fn add_test_endpoint(creds_dir: &std::path::Path, id: &str, url: &str, key: &str) {
+    let mut child = bin()
+        .args(["auth", "add-endpoint", id, "--url", url, "--stdin"])
+        .env("RUNVIL_CREDENTIALS_DIR", creds_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(format!("{key}\n").as_bytes())
+        .unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}
+
+#[test]
+fn doc_cli_renders_as_builtin_pack() {
+    let doc_out = bin()
+        .args(["doc", "cli", "--no-user-plugins", "--no-system-plugins"])
+        .output()
+        .unwrap();
+    assert_eq!(doc_out.status.code(), Some(0));
+    let doc_text = String::from_utf8(doc_out.stdout).unwrap();
+    assert!(doc_text.contains("# `runvil/cli`"), "{doc_text}");
+    assert!(doc_text.contains("--role <ROLE=MODEL>"), "{doc_text}");
+}
+
+#[test]
+fn multi_provider_roles_and_models_available_run_in_one_prompt() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    let creds_dir = dir.join("creds");
+
+    let strong_srv = MockHttpServer::start(|mut stream| {
+        let Some((headers, _)) = read_http_request(&mut stream) else {
+            return;
+        };
+        if headers.starts_with("GET /v1/models") {
+            let body = r#"{"data":[{"id":"opus-strong"}]}"#;
+            let _ = stream.write_all(&http_ok_response("application/json", body));
+        } else {
+            let sse = "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"STRONG_OK\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let _ = stream.write_all(&http_ok_response("text/event-stream", sse));
+        }
+    });
+    let fast_srv = MockHttpServer::start(|mut stream| {
+        let Some(_) = read_http_request(&mut stream) else {
+            return;
+        };
+        let sse = "data: {\"id\":\"2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"FAST_OK\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let _ = stream.write_all(&http_ok_response("text/event-stream", sse));
+    });
+
+    add_test_endpoint(
+        &creds_dir,
+        "ep-strong",
+        &format!("http://{}/v1", strong_srv.addr()),
+        "sk-strong-111",
+    );
+    add_test_endpoint(
+        &creds_dir,
+        "ep-fast",
+        &format!("http://{}/v1", fast_srv.addr()),
+        "sk-fast-222",
+    );
+
+    // Store role bindings via `runvil models role` into compressed keyring blob.
+    for (role, slug) in [
+        ("default", "ep-fast/flash-1"),
+        ("strong", "ep-strong/opus-strong"),
+        ("fast", "ep-fast/flash-1"),
+    ] {
+        let set_role = bin()
+            .args(["models", "role", role, slug])
+            .env("RUNVIL_CREDENTIALS_DIR", &creds_dir)
+            .output()
+            .unwrap();
+        assert_eq!(set_role.status.code(), Some(0));
+    }
+
+    let list_models = bin()
+        .args(["models", "--provider", "ep-strong", "--json"])
+        .env("RUNVIL_CREDENTIALS_DIR", &creds_dir)
+        .output()
+        .unwrap();
+    assert_eq!(list_models.status.code(), Some(0));
+    let listed: Value =
+        serde_json::from_str(&String::from_utf8(list_models.stdout).unwrap()).unwrap();
+    assert_eq!(
+        listed[0]["models"][0]["slug"],
+        json!("ep-strong/opus-strong")
+    );
+
+    let prompt = dir.join("multi_role.md");
+    fs::write(
+        &prompt,
+        "---\nname: mr\ndescription: Multi-role\nrunvil: 0\n---\n\n\
+         ## Step\n\n```lua\n\
+         local avail = models.available('chat')\n\
+         assert(#avail == 2, 'expected 2 available models, got ' .. tostring(#avail))\n\
+         local a = models.infer(models.get('strong'), 'q1')\n\
+         local b = models.infer(models.get('fast'), 'q2')\n\
+         return a .. '+' .. b\n\
+         ```\n",
+    )
+    .unwrap();
+
+    let run_out = bin()
+        .arg(&prompt)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .env("RUNVIL_CREDENTIALS_DIR", &creds_dir)
+        .env_remove("RUNVIL_GATEWAY_URL")
+        .env_remove("RUNVIL_MODEL")
+        .output()
+        .unwrap();
+    assert_eq!(
+        run_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(run_out.stdout).unwrap(),
+        "STRONG_OK+FAST_OK\n"
+    );
+
+    strong_srv.stop();
+    fast_srv.stop();
+}
+
 fn store_stdin_key(creds_dir: &std::path::Path, provider: &str, secret: &str) {
     let mut child = bin()
         .args(["auth", "set", provider, "--stdin"])

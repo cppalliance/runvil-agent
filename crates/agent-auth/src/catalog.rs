@@ -22,45 +22,30 @@ pub enum ProviderKind {
     Gateway,
 }
 
-/// Visual grouping category in the browser auth console.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ProviderCategory {
-    /// Frontier model providers and aggregators.
+pub(crate) enum ProviderCategory {
     Frontier,
-    /// High-throughput and regional OpenAI-compatible providers.
     Fast,
-    /// Local / self-hosted / dedicated GPU endpoints (Unsloth, RunPod, Custom).
     Local,
-    /// Web search and Gateway infrastructure credentials.
     Tools,
 }
 
-/// Wire protocol used by [`crate::verify_credential`] to probe a key live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ProbeKind {
-    /// `GET {base_url}/models` with `Authorization: Bearer <key>`.
+pub(crate) enum ProbeKind {
     OpenaiModels,
-    /// `GET {base_url}/models` with `x-api-key` and `anthropic-version`.
     AnthropicModels,
-    /// `GET {base_url}/models` with `x-goog-api-key`.
     GeminiModels,
-    /// `GET {base_url}/auth/key` with `Authorization: Bearer <key>`.
     OpenrouterKey,
-    /// `GET {base_url}/web/search?q=runvil&count=1` with `x-subscription-token`.
     BraveSearch,
-    /// `GET {base_url}/models` against a Runvil Gateway endpoint.
     GatewayModels,
 }
 
-/// OAuth 2.0 PKCE endpoints for 1-click browser API key minting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OAuthPkceSpec {
-    /// Browser authorization endpoint accepting `callback_url` and `code_challenge`.
-    pub authorize_url: String,
-    /// Token/key exchange `POST` endpoint accepting `{code, code_verifier, code_challenge_method}`.
-    pub token_url: String,
+pub(crate) struct OAuthPkceSpec {
+    pub(crate) authorize_url: String,
+    pub(crate) token_url: String,
 }
 
 /// Declarative metadata for one supported Runvil credential.
@@ -75,8 +60,7 @@ pub struct ProviderEntry {
     pub display_name: String,
     /// Functional role (`Model`, `Search`, or `Gateway`).
     pub kind: ProviderKind,
-    /// UI category grouping (`Frontier`, `Fast`, or `Tools`).
-    pub category: ProviderCategory,
+    pub(crate) category: ProviderCategory,
     /// Environment variable holding the secret API key (`"GEMINI_API_KEY"`).
     pub key_env: String,
     /// Environment variable overriding `base_url` (`"GEMINI_BASE_URL"`).
@@ -88,10 +72,8 @@ pub struct ProviderEntry {
     /// Expected key prefix hint shown in UI placeholders (`"AIza"`, `"sk-ant-"`).
     #[serde(default)]
     pub key_prefix: String,
-    /// Live HTTP validation strategy.
-    pub probe: ProbeKind,
-    /// Optional OAuth PKCE browser minting configuration.
-    pub oauth: Option<OAuthPkceSpec>,
+    pub(crate) probe: ProbeKind,
+    pub(crate) oauth: Option<OAuthPkceSpec>,
 }
 
 #[derive(Debug, Deserialize)]

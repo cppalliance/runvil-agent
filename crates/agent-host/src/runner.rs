@@ -13,10 +13,11 @@ use std::time::Duration;
 
 use harness_client::{TokioTimer, WebSearchResource};
 use runvil::harness::{HostResources, Plugin, PromptSet, RunId, RunRecorder};
+use runvil::plugin::{Pack, PackInfo, ToolContext};
 use runvil::vfs::{RealBackend, VfsRef};
 use runvil::{
-    Error, ErrorCode, ErrorFact, Harness, HelpScope, Host, Prompt, PromptFinder, RunControl,
-    RunReport, RunSetup,
+    BoxFuture, Error, ErrorCode, ErrorFact, Harness, HelpScope, Host, Prompt, PromptFinder,
+    RunControl, RunReport, RunSetup, ToolInfo, ToolOutput, make_tool_error,
 };
 use runvil_client::{make_failure_error, with_fact};
 use runvil_journal::{
@@ -265,6 +266,32 @@ struct ExecEnv {
     redactor: Redactor,
 }
 
+const CLI_DOC_PACK: PackInfo = PackInfo::new("runvil/cli")
+    .description("Command-line flags, subcommands, roles, credentials, and debugging workflows")
+    .help(include_str!("../../../docs/cli.md"));
+
+#[derive(Debug)]
+struct CliDocPack;
+
+impl Pack for CliDocPack {
+    fn tools(&self) -> Vec<ToolInfo> {
+        Vec::new()
+    }
+
+    fn call<'a>(
+        &'a self,
+        _cx: ToolContext<'a>,
+        _args: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput, Error>> {
+        Box::pin(async {
+            Err(make_tool_error(
+                ErrorCode::ToolBackend,
+                "runvil/cli offers no tools",
+            ))
+        })
+    }
+}
+
 /// Renders Markdown documentation for `topics` (defaulting an empty slice to
 /// [`HelpScope::Index`]) over the Plugins configured by `plugins`.
 ///
@@ -296,7 +323,11 @@ pub fn render_help(plugins: &PluginOptions, topics: &[String]) -> Result<String,
             true,
         )
     })?;
-    let mut builder = Host::builder(Arc::new(PromptSet::new()));
+    let mut builder = Host::builder(Arc::new(PromptSet::new())).with_rust_plugin(|registry| {
+        registry.insert(CLI_DOC_PACK, |_: &runvil::packs::PackId| {
+            Ok(Arc::new(CliDocPack) as Arc<dyn Pack>)
+        })
+    });
     for file in &discovered.files {
         builder = builder.with_plugin_file(&file.path);
     }
@@ -838,7 +869,8 @@ async fn build_run_setup(
         let mut setup = session
             .setup(broker_res.broker, Arc::new(TokioTimer))
             .map_err(|error| enrich_parse_error(error, &env.assets.discovery, &[], &[]))?
-            .vfs(vfs);
+            .vfs(vfs)
+            .role_models(broker_res.role_models);
         if let Some(model_id) = broker_res.selected_model {
             setup = setup.selected_model(model_id);
         }
@@ -850,7 +882,8 @@ async fn build_run_setup(
         };
         let mut setup = RunSetup::new(recorder, broker_res.broker, TokioTimer)
             .args(args_json)
-            .vfs(vfs);
+            .vfs(vfs)
+            .role_models(broker_res.role_models);
         if let Some(model_id) = broker_res.selected_model {
             setup = setup.selected_model(model_id);
         }

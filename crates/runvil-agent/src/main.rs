@@ -23,20 +23,7 @@ use runvil::ErrorCode;
 use crate::cli::ParseOutcome;
 use crate::diagnostics::{Diagnostic, ErrorFormat, ExitKind};
 
-const MODEL_WORKFLOW_CARD: &str = "\
-# Operating `runvil` (Model Entry Card)
-
-Core commands:
-- Static check (offline, instant): `runvil <PROMPT_FILE> --check --error-format json`
-- Manage API keys / launch browser console: `runvil login` (or `runvil auth status`, `runvil auth set <provider>`, `runvil auth add-endpoint <id> --url <url>`)
-- Run with journal + breakpoint: `runvil <PROMPT_FILE> --journal .runvil/journal.db --stop-after <Section> --dump-store ./snap`
-- Inspect recorded run: `runvil inspect <RUN_ID> --effects --events --json`
-- Replay earlier stages from SQLite: `runvil replay <RUN_ID> --until-before <Section>`
-- Read language, Pack, and tool docs: `runvil doc <scope> [scope ...]` (for example `runvil doc all`, `runvil doc engine/language engine/tools urls`, or `runvil doc std/read`)
-
----
-
-";
+const MODEL_WORKFLOW_CARD: &str = include_str!("../../../docs/model-card.md");
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -59,20 +46,47 @@ async fn main() -> ExitCode {
             print!("{text}");
             ExitCode::SUCCESS
         }
-        ParseOutcome::HelpModel => match agent_host::render_help(&PluginOptions::default(), &[]) {
-            Ok(index) => emit_stdout(&format!("{MODEL_WORKFLOW_CARD}{index}"), ErrorFormat::Text),
-            Err(failure) => finish_run(Err(failure), ErrorFormat::Text),
-        },
+        ParseOutcome::HelpModel => {
+            let Ok(res) = tokio::task::spawn_blocking(|| {
+                agent_host::render_help(&PluginOptions::default(), &[])
+            })
+            .await
+            else {
+                return ExitCode::from(ExitKind::Runtime);
+            };
+            match res {
+                Ok(index) => {
+                    emit_stdout(&format!("{MODEL_WORKFLOW_CARD}{index}"), ErrorFormat::Text)
+                }
+                Err(failure) => finish_run(Err(failure), ErrorFormat::Text),
+            }
+        }
         ParseOutcome::Doc(args) => {
             let plugins = args.plugin_options();
-            match agent_host::render_help(&plugins, &args.topics) {
-                Ok(markdown) => emit_stdout(&markdown, args.error_format),
-                Err(failure) => finish_run(Err(failure), args.error_format),
+            let topics = args.topics;
+            let error_format = args.error_format;
+            let Ok(res) =
+                tokio::task::spawn_blocking(move || agent_host::render_help(&plugins, &topics))
+                    .await
+            else {
+                return ExitCode::from(ExitKind::Runtime);
+            };
+            match res {
+                Ok(markdown) => emit_stdout(&markdown, error_format),
+                Err(failure) => finish_run(Err(failure), error_format),
             }
         }
         ParseOutcome::Auth(args) => {
             let redactor = Redactor::from_env(None, None);
             match auth_cmd::execute_auth(*args).await {
+                Ok(Some(text)) => emit_stdout(&text, ErrorFormat::Text),
+                Ok(None) => ExitCode::SUCCESS,
+                Err((diag, fmt)) => auth_cmd::render_auth_failure(&diag, fmt, &redactor),
+            }
+        }
+        ParseOutcome::Models(args) => {
+            let redactor = Redactor::from_env(None, None);
+            match auth_cmd::execute_models(*args).await {
                 Ok(Some(text)) => emit_stdout(&text, ErrorFormat::Text),
                 Ok(None) => ExitCode::SUCCESS,
                 Err((diag, fmt)) => auth_cmd::render_auth_failure(&diag, fmt, &redactor),

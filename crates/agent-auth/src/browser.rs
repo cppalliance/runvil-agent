@@ -12,7 +12,7 @@ use crate::error::AuthError;
 /// # Errors
 /// Returns [`AuthError::InvalidUrl`] if `raw_url` is not a clean `http(s)` URL,
 /// or [`AuthError::Io`] if no platform launcher could be spawned.
-pub fn open_browser(raw_url: &str) -> Result<(), AuthError> {
+pub(crate) fn open_browser(raw_url: &str) -> Result<(), AuthError> {
     let parsed = Url::parse(raw_url).map_err(|err| AuthError::InvalidUrl(err.to_string()))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(AuthError::InvalidUrl(format!(

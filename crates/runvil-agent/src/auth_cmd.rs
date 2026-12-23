@@ -7,8 +7,8 @@ use std::process::ExitCode;
 
 use agent_auth::{
     AuthError, ConsoleOptions, CredentialSource, CredentialStatus, CredentialStore, CustomDialect,
-    ProviderEntry, VerifyOutcome, catalog, find_provider, login_openrouter_pkce, read_secret_line,
-    run_console, verify_credential,
+    ProviderEntry, VALID_ROLES, VerifyOutcome, catalog, discover_models, find_provider,
+    login_openrouter_pkce, read_secret_line, run_console, verify_credential,
 };
 use agent_host::{CustomProviderSpec, HostFailure, Redactor, RunRequest};
 use runvil::ErrorFact;
@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::cli::{
     AuthAddEndpointArgs, AuthArgs, AuthLoginArgs, AuthRemoveArgs, AuthSetArgs, AuthStatusArgs,
-    AuthSubcommand, AuthTestArgs, AuthUiArgs,
+    AuthSubcommand, AuthTestArgs, AuthUiArgs, ModelsArgs, ModelsRoleArgs, ModelsSubcommand,
 };
 use crate::diagnostics::{Diagnostic, ErrorFormat, ExitKind};
 
@@ -60,6 +60,15 @@ pub(crate) async fn execute_auth(
     }
 }
 
+pub(crate) async fn execute_models(
+    args: ModelsArgs,
+) -> Result<Option<String>, (Diagnostic, ErrorFormat)> {
+    match args.action {
+        None => run_models_list(args.provider.as_deref(), args.json, args.error_format).await,
+        Some(ModelsSubcommand::Role(role_args)) => run_models_role(&role_args),
+    }
+}
+
 pub(crate) fn inject_stored_credentials(
     request: &mut RunRequest,
     no_keyring: bool,
@@ -93,6 +102,15 @@ pub(crate) fn inject_stored_credentials(
 
     if !include_store {
         return Ok(());
+    }
+
+    let explicit_cli_or_env_model =
+        request.model.model.is_some() || std::env::var("RUNVIL_MODEL").is_ok_and(|v| !v.is_empty());
+    for (role, target) in resolved.role_models {
+        if role == "default" && explicit_cli_or_env_model {
+            continue;
+        }
+        request.model.role_models.entry(role).or_insert(target);
     }
 
     for (env_name, secret) in resolved.provider_keys {
@@ -549,4 +567,105 @@ pub(crate) fn render_auth_failure(
 ) -> ExitCode {
     eprintln!("{}", diag.render(error_format, redactor));
     ExitCode::from(diag.exit_kind())
+}
+
+async fn run_models_list(
+    provider_filter: Option<&str>,
+    as_json: bool,
+    error_format: ErrorFormat,
+) -> Result<Option<String>, (Diagnostic, ErrorFormat)> {
+    let store = CredentialStore::open_default();
+    let providers = discover_models(&store, provider_filter)
+        .await
+        .map_err(|err| (map_auth_error(&err), error_format))?;
+    if as_json {
+        let text = serde_json::to_string_pretty(&providers).unwrap_or_else(|_| String::from("[]"));
+        return Ok(Some(format!("{text}\n")));
+    }
+    if providers.is_empty() {
+        return Ok(Some(String::from(
+            "no configured model providers found (run `runvil login` to add API keys)\n",
+        )));
+    }
+    let mut out = String::new();
+    for prov in &providers {
+        if let Some(ref err) = prov.error {
+            let _ = writeln!(
+                out,
+                "# {} ({}) - error: {err}",
+                prov.display_name, prov.provider_id
+            );
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "# {} ({} model{})",
+            prov.display_name,
+            prov.models.len(),
+            if prov.models.len() == 1 { "" } else { "s" }
+        );
+        for m in &prov.models {
+            let ctx = m
+                .context
+                .map_or_else(|| String::from("-"), |c| format!("{c}"));
+            let _ = writeln!(out, "  {:<44} kind={:<10} context={ctx}", m.slug, m.kind);
+        }
+    }
+    Ok(Some(out))
+}
+
+fn run_models_role(args: &ModelsRoleArgs) -> Result<Option<String>, (Diagnostic, ErrorFormat)> {
+    let store = CredentialStore::open_default();
+    if let Some(ref role) = args.role {
+        if args.clear {
+            store
+                .set_role(role, None)
+                .map_err(|err| (map_auth_error(&err), args.error_format))?;
+            eprintln!("cleared: role `{role}` now inherits `default`");
+            return Ok(None);
+        }
+        if let Some(ref model_slug) = args.model {
+            store
+                .set_role(role, Some(model_slug))
+                .map_err(|err| (map_auth_error(&err), args.error_format))?;
+            eprintln!("saved: role `{role}` -> `{model_slug}`");
+            return Ok(None);
+        }
+        let roles = store
+            .roles()
+            .map_err(|err| (map_auth_error(&err), args.error_format))?;
+        let val = roles.get(&role.to_ascii_lowercase()).cloned();
+        if args.json {
+            let payload = serde_json::json!({ "role": role, "model": val });
+            return Ok(Some(format!("{payload}\n")));
+        }
+        return Ok(Some(format!(
+            "{role}: {}\n",
+            val.as_deref().unwrap_or("(inherits default)")
+        )));
+    }
+
+    let roles = store
+        .roles()
+        .map_err(|err| (map_auth_error(&err), args.error_format))?;
+    if args.json {
+        let text = serde_json::to_string_pretty(&roles).unwrap_or_else(|_| String::from("{}"));
+        return Ok(Some(format!("{text}\n")));
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "{:<12} MODEL", "ROLE");
+    for role in VALID_ROLES {
+        let target = roles.get(role).map_or_else(
+            || {
+                if role == "default" {
+                    "(unset)"
+                } else {
+                    "(inherits default)"
+                }
+            },
+            String::as_str,
+        );
+        let _ = writeln!(out, "{role:<12} {target}");
+    }
+    Ok(Some(out))
 }

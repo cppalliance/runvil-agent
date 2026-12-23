@@ -17,9 +17,11 @@ runvil-client.workspace = true
 runvil-journal.workspace = true
 runvil-plugin-sdk.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 std-plugin.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+url.workspace = true
 urls-plugin.workspace = true
 web-plugin.workspace = true
 

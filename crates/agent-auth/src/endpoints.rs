@@ -1,21 +1,16 @@
-//! Persistent non-secret endpoint configuration (`endpoints.toml`): per-provider
-//! custom base URLs (for RunPod, Unsloth ports, regional mirrors) and multiple
-//! user-defined custom endpoints (`--model <custom_id>/<model>`).
+//! Custom endpoint types and serializable [`StoredConfig`] packed into the OS
+//! keyring via [`crate::codec`].
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{ProbeKind, ProviderCategory, ProviderEntry, ProviderKind, catalog};
 use crate::error::AuthError;
-use crate::vault::{fill_random, hex_encode};
 use crate::verify::validate_http_base;
 
-const ENDPOINTS_FILE_NAME: &str = "endpoints.toml";
+/// Fixed Runvil role names configurable in `StoredConfig.roles`.
+pub const VALID_ROLES: [&str; 5] = ["default", "strong", "small", "fast", "creative"];
 
 /// Wire dialect spoken by a user-defined custom endpoint.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,24 +45,18 @@ impl CustomDialect {
     }
 }
 
-/// One user-defined custom inference endpoint stored in `endpoints.toml`.
+/// One user-defined custom inference endpoint stored inside [`StoredConfig`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CustomEndpoint {
-    /// Lowercase slug used in `--model <id>/<model>` (for example `"runpod-qwen"`).
-    pub id: String,
-    /// Human-readable label shown in the console.
-    pub display_name: String,
-    /// Validated HTTP(S) API root URL.
-    pub base_url: String,
-    /// Wire dialect (`openai`, `anthropic`, or `gemini`).
+pub(crate) struct CustomEndpoint {
+    pub(crate) id: String,
+    pub(crate) display_name: String,
+    pub(crate) base_url: String,
     #[serde(default)]
-    pub dialect: CustomDialect,
+    pub(crate) dialect: CustomDialect,
 }
 
 impl CustomEndpoint {
-    /// Keyring account / synthesized env var identifier for this custom endpoint.
-    #[must_use]
-    pub fn key_env(&self) -> String {
+    pub(crate) fn key_env(&self) -> String {
         let upper: String = self
             .id
             .chars()
@@ -82,9 +71,7 @@ impl CustomEndpoint {
         format!("RUNVIL_CUSTOM_{upper}_API_KEY")
     }
 
-    /// Base URL override env var identifier for this custom endpoint.
-    #[must_use]
-    pub fn url_env(&self) -> String {
+    pub(crate) fn url_env(&self) -> String {
         let upper: String = self
             .id
             .chars()
@@ -99,10 +86,7 @@ impl CustomEndpoint {
         format!("RUNVIL_CUSTOM_{upper}_BASE_URL")
     }
 
-    /// Converts this custom endpoint into a [`ProviderEntry`] so status,
-    /// keyring storage, and live HTTP verification treat it uniformly.
-    #[must_use]
-    pub fn to_provider_entry(&self) -> ProviderEntry {
+    pub(crate) fn to_provider_entry(&self) -> ProviderEntry {
         ProviderEntry {
             id: self.id.clone(),
             aliases: Vec::new(),
@@ -120,65 +104,39 @@ impl CustomEndpoint {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(crate) struct EndpointsDocument {
+/// Complete non-key configuration serialized to JSON, compressed with
+/// [`crate::codec`]'s preset dictionary, and stored under `runvil:config` in
+/// the OS keyring (zero dotfiles in `$HOME`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredConfig {
     #[serde(default)]
     pub(crate) urls: BTreeMap<String, String>,
     #[serde(default)]
     pub(crate) custom: Vec<CustomEndpoint>,
+    #[serde(default)]
+    pub(crate) roles: BTreeMap<String, String>,
 }
 
-impl EndpointsDocument {
-    pub(crate) fn load(dir: &Path) -> Result<Self, AuthError> {
-        let path = dir.join(ENDPOINTS_FILE_NAME);
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(&path)?;
-        toml::from_str::<Self>(&raw)
-            .map_err(|err| AuthError::InvalidUrl(format!("{}: {err}", path.display())))
-    }
-
-    pub(crate) fn save(&self, dir: &Path) -> Result<(), AuthError> {
-        fs::create_dir_all(dir)?;
-        let path = dir.join(ENDPOINTS_FILE_NAME);
-        let mut out = String::from(
-            "# Runvil custom endpoints and saved Base URL overrides.\n# Managed by `runvil login` / `runvil auth`.\n",
-        );
-        if !self.urls.is_empty() {
-            let _ = writeln!(out, "\n[urls]");
-            for (k, v) in &self.urls {
-                let _ = writeln!(out, "{k:?} = {v:?}");
-            }
-        }
-        for item in &self.custom {
-            let _ = writeln!(out, "\n[[custom]]");
-            let _ = writeln!(out, "id = {:?}", item.id);
-            let _ = writeln!(out, "display_name = {:?}", item.display_name);
-            let _ = writeln!(out, "base_url = {:?}", item.base_url);
-            let _ = writeln!(out, "dialect = {:?}", item.dialect.as_str());
-        }
-
-        let mut suffix = [0_u8; 8];
-        fill_random(&mut suffix)?;
-        let tmp: PathBuf = dir.join(format!(
-            "{ENDPOINTS_FILE_NAME}.{}.rv-tmp",
-            hex_encode(&suffix)
-        ));
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        file.write_all(out.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        if let Err(err) = fs::rename(&tmp, &path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(AuthError::Io(err));
-        }
-        Ok(())
+impl StoredConfig {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.urls.is_empty() && self.custom.is_empty() && self.roles.is_empty()
     }
 }
 
-/// Validates a custom endpoint slug (`a-z`, `0-9`, `-`, `_`, non-colliding with
-/// built-in providers or reserved subcommands).
+/// Validates a role name (`default`, `strong`, `small`, `fast`, `creative`).
+pub(crate) fn validate_role_name(raw: &str) -> Result<&'static str, AuthError> {
+    let trimmed = raw.trim();
+    VALID_ROLES
+        .into_iter()
+        .find(|role| role.eq_ignore_ascii_case(trimmed))
+        .ok_or_else(|| {
+            AuthError::InvalidUrl(format!(
+                "unknown model role `{trimmed}` (expected default, strong, small, fast, or creative)"
+            ))
+        })
+}
+
+/// Validates a custom endpoint slug (`a-z`, `0-9`, `-`, `_`).
 pub(crate) fn validate_custom_id(raw: &str) -> Result<String, AuthError> {
     let id = raw.trim().to_ascii_lowercase();
     if id.is_empty() || id.len() > 48 {

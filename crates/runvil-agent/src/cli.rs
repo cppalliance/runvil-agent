@@ -22,6 +22,7 @@ pub(crate) enum ParseOutcome {
     HelpModel,
     Doc(Box<DocArgs>),
     Auth(Box<AuthArgs>),
+    Models(Box<ModelsArgs>),
     Run {
         request: Box<RunRequest>,
         no_keyring: bool,
@@ -29,6 +30,66 @@ pub(crate) enum ParseOutcome {
     },
     Runs(RunsArgs),
     Inspect(Box<InspectArgs>),
+}
+
+#[derive(Debug, PartialEq, Eq, Args)]
+pub(crate) struct ModelsArgs {
+    #[command(subcommand)]
+    pub(crate) action: Option<ModelsSubcommand>,
+    #[arg(
+        long,
+        value_name = "ID",
+        value_parser = parse_non_empty_string,
+        help = "Filter model discovery to a single configured provider (`anthropic`, `unsloth`, etc.)"
+    )]
+    pub(crate) provider: Option<String>,
+    #[arg(long, help = "Emit JSON output")]
+    pub(crate) json: bool,
+    #[arg(
+        long = "error-format",
+        value_enum,
+        default_value_t = ErrorFormat::Text,
+        value_name = "FMT",
+        help = "Diagnostic format on stderr: text (default) or json"
+    )]
+    pub(crate) error_format: ErrorFormat,
+}
+
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+pub(crate) enum ModelsSubcommand {
+    #[command(
+        about = "Inspect, set, or clear persistent model role bindings (`default`, `strong`, `small`, `fast`, `creative`)"
+    )]
+    Role(ModelsRoleArgs),
+}
+
+#[derive(Debug, PartialEq, Eq, Args)]
+pub(crate) struct ModelsRoleArgs {
+    #[arg(
+        value_name = "ROLE",
+        value_parser = parse_non_empty_string,
+        help = "Role name (`default`, `strong`, `small`, `fast`, or `creative`); omit to list all roles"
+    )]
+    pub(crate) role: Option<String>,
+    #[arg(
+        value_name = "MODEL",
+        conflicts_with = "clear",
+        value_parser = parse_non_empty_string,
+        help = "Model slug (`<provider>/<model>`) to bind to ROLE"
+    )]
+    pub(crate) model: Option<String>,
+    #[arg(long, help = "Clear ROLE so it inherits `default`")]
+    pub(crate) clear: bool,
+    #[arg(long, help = "Emit JSON role map")]
+    pub(crate) json: bool,
+    #[arg(
+        long = "error-format",
+        value_enum,
+        default_value_t = ErrorFormat::Text,
+        value_name = "FMT",
+        help = "Diagnostic format on stderr: text (default) or json"
+    )]
+    pub(crate) error_format: ErrorFormat,
 }
 
 #[derive(Debug, PartialEq, Eq, Args)]
@@ -351,6 +412,7 @@ pub(crate) struct CommonRunArgs {
     pub(crate) brave_key: Option<String>,
     pub(crate) search_rps: Option<f64>,
     pub(crate) model: Option<String>,
+    pub(crate) roles: Vec<(String, String)>,
     pub(crate) timeout: Option<NonZeroU64>,
     pub(crate) journal: Option<PathBuf>,
     pub(crate) stop: Option<StopCondition>,
@@ -367,6 +429,10 @@ impl CommonRunArgs {
     ) -> (RunRequest, bool, ErrorFormat) {
         let error_format = self.error_format;
         let no_keyring = self.no_keyring;
+        let mut role_models = std::collections::BTreeMap::new();
+        for (role, target) in self.roles {
+            role_models.insert(role, target);
+        }
         let req = RunRequest {
             prompt,
             check,
@@ -386,6 +452,7 @@ impl CommonRunArgs {
             model: ModelOptions {
                 offline: self.offline,
                 model: self.model,
+                role_models,
                 gateway_url: self.gateway_url,
                 gateway_key: self.gateway_key,
                 brave_key: self.brave_key,
@@ -543,6 +610,8 @@ enum CliValueError {
     InvalidRunId(String),
     #[error("run id must be a positive integer, got {0}")]
     NonPositiveRunId(i64),
+    #[error("expected `ROLE=MODEL` (for example `strong=anthropic/claude-opus-4-6`), got {0:?}")]
+    InvalidRoleSpec(String),
 }
 
 #[must_use]
@@ -577,7 +646,7 @@ fn prepare_argv(raw_args: Vec<String>) -> (Vec<String>, ErrorFormat) {
         Some("-h" | "--help" | "help") => None,
         Some(
             sub @ ("run" | "replay" | "step" | "continue" | "runs" | "inspect" | "doc" | "auth"
-            | "login"),
+            | "login" | "models"),
         ) => Some((sub, 1)),
         _ => Some(("run", 0)),
     };
@@ -670,6 +739,7 @@ fn finish_parse(command: RawCommand) -> Result<ParseOutcome, CliError> {
         RawCommand::Inspect(inspect) => Ok(ParseOutcome::Inspect(inspect)),
         RawCommand::Doc(doc) => Ok(ParseOutcome::Doc(doc)),
         RawCommand::Auth(auth) => Ok(ParseOutcome::Auth(auth)),
+        RawCommand::Models(models) => Ok(ParseOutcome::Models(models)),
         RawCommand::Login(login) => {
             let action = match login.provider.as_deref() {
                 Some(p) if p.eq_ignore_ascii_case("openrouter") => {
@@ -734,6 +804,10 @@ enum RawCommand {
         about = "Open the Runvil Credentials browser console (or mint an OpenRouter key via PKCE)"
     )]
     Login(Box<TopLoginArgs>),
+    #[command(
+        about = "List available provider models or inspect/assign model roles (`default`, `strong`, `small`, `fast`, `creative`)"
+    )]
+    Models(Box<ModelsArgs>),
 }
 
 #[derive(Args)]
@@ -930,6 +1004,13 @@ struct RawCommonRunArgs {
     )]
     model: Option<String>,
     #[arg(
+        long = "role",
+        value_name = "ROLE=MODEL",
+        value_parser = parse_role_spec,
+        help = "Bind a model role (`default`, `strong`, `small`, `fast`, `creative`) to `<provider>/<model>` (repeatable)"
+    )]
+    roles: Vec<(String, String)>,
+    #[arg(
         long = "timeout",
         value_name = "SECONDS",
         value_parser = parse_positive_u64,
@@ -990,6 +1071,7 @@ impl RawCommonRunArgs {
             brave_key: self.brave_key,
             search_rps: self.search_rps,
             model: self.model,
+            roles: self.roles,
             timeout: self.timeout,
             journal: self.journal,
             stop,
@@ -1185,6 +1267,18 @@ fn parse_run_id(raw: &str) -> Result<RunId, CliValueError> {
         return Err(CliValueError::NonPositiveRunId(parsed));
     }
     Ok(RunId::from_raw(parsed))
+}
+
+fn parse_role_spec(raw: &str) -> Result<(String, String), CliValueError> {
+    let Some((role, model)) = raw.split_once('=') else {
+        return Err(CliValueError::InvalidRoleSpec(raw.to_owned()));
+    };
+    let role = role.trim().to_ascii_lowercase();
+    let model = model.trim().to_owned();
+    if role.is_empty() || model.is_empty() {
+        return Err(CliValueError::InvalidRoleSpec(raw.to_owned()));
+    }
+    Ok((role, model))
 }
 
 fn map_clap_error(error: &clap::Error, error_format: ErrorFormat) -> CliError {
@@ -1434,6 +1528,7 @@ mod tests {
                     model: ModelOptions {
                         offline: true,
                         model: Some(String::from("gpt-5")),
+                        role_models: std::collections::BTreeMap::new(),
                         gateway_url: Some(String::from("http://127.0.0.1:8189/v1")),
                         gateway_key: Some(String::from("secret")),
                         brave_key: Some(String::from("brave-secret")),

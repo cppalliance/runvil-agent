@@ -2,6 +2,7 @@
 //! listener.
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,7 +21,7 @@ use crate::error::AuthError;
 use crate::pkce::{PkceSession, constant_time_str_eq};
 use crate::store::{CredentialStatus, CredentialStore, StorageKind};
 use crate::vault::{fill_random, hex_encode};
-use crate::verify::{VerifyOutcome, verify_credential};
+use crate::verify::{ProviderModels, VerifyOutcome, discover_models, verify_credential};
 
 const UI_HTML: &str = include_str!("ui.html");
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -30,12 +31,12 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(15);
 const CSP_HEADER: &str =
     "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'";
 
-/// Configuration options for [`run_console`] and [`start_console`].
+/// Configuration options for [`run_console`].
 #[derive(Debug, Clone)]
 pub struct ConsoleOptions {
     /// Optional provider id (`"gemini"`) to scroll and focus on page load.
     pub focus: Option<String>,
-    /// Whether to invoke [`open_browser`] automatically once bound.
+    /// Whether to open the default browser automatically once bound.
     pub open_browser: bool,
     /// Maximum idle lifetime before the local server shuts down automatically.
     pub idle_timeout: Duration,
@@ -59,41 +60,39 @@ impl Default for ConsoleOptions {
 
 /// Running loopback console handle for programmatic inspection and tests.
 #[derive(Debug)]
-pub struct ConsoleHandle {
+pub(crate) struct ConsoleHandle {
+    #[cfg(test)]
     addr: SocketAddr,
+    #[cfg(test)]
     session_token: String,
     url: String,
+    #[cfg(test)]
     shutdown_tx: watch::Sender<bool>,
     join: tokio::task::JoinHandle<()>,
 }
 
 impl ConsoleHandle {
-    /// Bound `127.0.0.1:<port>` socket address.
-    #[must_use]
-    pub const fn addr(&self) -> SocketAddr {
+    #[cfg(test)]
+    pub(crate) const fn addr(&self) -> SocketAddr {
         self.addr
     }
 
-    /// Random per-launch CSRF token expected in `X-Runvil-Token`.
-    #[must_use]
-    pub fn session_token(&self) -> &str {
+    #[cfg(test)]
+    pub(crate) fn session_token(&self) -> &str {
         &self.session_token
     }
 
-    /// Full browser launch URL including `#token=...`.
-    #[must_use]
-    pub fn url(&self) -> &str {
+    pub(crate) fn url(&self) -> &str {
         &self.url
     }
 
-    /// Signals graceful shutdown and awaits completion.
-    pub async fn shutdown(self) {
+    #[cfg(test)]
+    pub(crate) async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.join.await;
     }
 
-    /// Waits until the user clicks Done, `SIGINT` arrives, or idle timeout expires.
-    pub async fn wait(self) {
+    pub(crate) async fn wait(self) {
         let _ = self.join.await;
     }
 }
@@ -131,6 +130,17 @@ struct StatusPayload {
     storage_label: &'static str,
     focus: Option<String>,
     providers: Vec<CredentialStatus>,
+    roles: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct RolesUpdateRequest {
+    roles: BTreeMap<String, String>,
+}
+
+#[derive(Serialize)]
+struct ModelsPayload {
+    providers: Vec<ProviderModels>,
 }
 
 #[derive(Deserialize)]
@@ -180,11 +190,7 @@ struct OAuthStartPayload {
     authorize_url: String,
 }
 
-/// Starts the loopback auth console on `127.0.0.1:0` and returns its live handle.
-///
-/// # Errors
-/// Returns [`AuthError`] if random token generation or loopback socket binding fails.
-pub async fn start_console(
+pub(crate) async fn start_console(
     store: CredentialStore,
     options: ConsoleOptions,
 ) -> Result<ConsoleHandle, AuthError> {
@@ -226,9 +232,12 @@ pub async fn start_console(
     let join = tokio::spawn(accept_loop(listener, state, shutdown_rx, idle_timeout));
 
     Ok(ConsoleHandle {
+        #[cfg(test)]
         addr,
+        #[cfg(test)]
         session_token,
         url,
+        #[cfg(test)]
         shutdown_tx,
         join,
     })
@@ -446,13 +455,36 @@ async fn dispatch_authenticated_api(
     state: &ServerState,
 ) -> HttpResponse {
     if req.method == "GET" && path == "/api/status" {
-        return match state.store.list_status() {
-            Ok(providers) => json_ok(&StatusPayload {
+        return match (state.store.list_status(), state.store.roles()) {
+            (Ok(providers), Ok(roles)) => json_ok(&StatusPayload {
                 storage_kind: state.store.storage_kind(),
                 storage_label: state.store.storage_kind().label(),
                 focus: state.focus.clone(),
                 providers,
+                roles,
             }),
+            (Err(err), _) | (_, Err(err)) => {
+                json_error(500, "Internal Server Error", &err.to_string())
+            }
+        };
+    }
+
+    if req.method == "GET" && path == "/api/models" {
+        return match discover_models(&state.store, None).await {
+            Ok(providers) => json_ok(&ModelsPayload { providers }),
+            Err(err) => json_error(500, "Internal Server Error", &err.to_string()),
+        };
+    }
+
+    if req.method == "PUT" && path == "/api/roles" {
+        let Ok(parsed) = serde_json::from_slice::<RolesUpdateRequest>(&req.body) else {
+            return json_error(400, "Bad Request", "malformed roles JSON");
+        };
+        if let Err(err) = state.store.replace_roles(&parsed.roles) {
+            return json_error(400, "Bad Request", &err.to_string());
+        }
+        return match state.store.roles() {
+            Ok(roles) => json_ok(&serde_json::json!({ "roles": roles })),
             Err(err) => json_error(500, "Internal Server Error", &err.to_string()),
         };
     }
