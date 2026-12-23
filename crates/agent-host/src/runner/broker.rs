@@ -213,6 +213,18 @@ pub(super) async fn resolve_broker(
         .as_deref()
         .is_some_and(|value| !value.is_empty())
         || non_empty_env("RUNVIL_GATEWAY_URL").is_some();
+    let stored_gateway_configured = options
+        .stored_gateway_url
+        .as_deref()
+        .is_some_and(|value| !value.is_empty());
+    let explicit_direct_cli = raw_model
+        .as_deref()
+        .is_some_and(|s| is_direct_slug(s, options))
+        || options
+            .role_models
+            .values()
+            .any(|s| is_direct_slug(s, options));
+    let force_gateway = explicit_gateway_url || (stored_gateway_configured && !explicit_direct_cli);
 
     let cli_roles = parse_role_entries(&options.role_models)?;
     let stored_roles = parse_role_entries(&options.stored_role_models)?;
@@ -236,7 +248,7 @@ pub(super) async fn resolve_broker(
         });
     }
 
-    if !explicit_gateway_url
+    if !force_gateway
         && let Some(direct_res) = resolve_direct_composite(
             raw_model.as_deref(),
             &cli_roles,
@@ -253,7 +265,7 @@ pub(super) async fn resolve_broker(
     let selected_model = raw_model.map(ModelId::gateway).transpose()?;
     let mut gw_roles = BTreeMap::new();
     for (role, raw) in stored_roles {
-        if !is_direct_slug(&raw, options)
+        if (force_gateway || !is_direct_slug(&raw, options))
             && let Ok(id) = ModelId::gateway(raw)
         {
             gw_roles.insert(role, id);
