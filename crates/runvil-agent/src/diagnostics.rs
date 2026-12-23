@@ -28,7 +28,6 @@ pub(crate) fn render(diag: &Diagnostic, format: ErrorFormat, redactor: &Redactor
     }
 }
 
-#[must_use]
 pub(crate) fn exit_code(kind: ExitKind) -> ExitCode {
     ExitCode::from(kind.code())
 }

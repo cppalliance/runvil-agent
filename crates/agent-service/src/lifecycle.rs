@@ -6,6 +6,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrd};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::discovery::{
@@ -16,9 +17,11 @@ use crate::error::ServiceError;
 use crate::probe::{HealthSnapshot, probe_health, request_shutdown};
 
 const LOCK_FILE_NAME: &str = "daemon.lock";
-const LOCK_STALE_AGE: Duration = Duration::from_secs(10);
+const LOCK_STALE_AGE: Duration = Duration::from_secs(30);
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(50);
-const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(6);
+const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(15);
+
+static LOCK_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 const SHUTDOWN_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
@@ -323,6 +326,7 @@ async fn wait_for_daemon_ready(
 
 pub(crate) struct DaemonLock {
     path: PathBuf,
+    owner_tag: String,
 }
 
 impl DaemonLock {
@@ -345,10 +349,17 @@ impl DaemonLock {
         ensure_private_dir(dir)?;
         let lock_path = dir.join(LOCK_FILE_NAME);
         let deadline = Instant::now() + timeout;
+        let seq = LOCK_SEQ.fetch_add(1, AtomicOrd::Relaxed);
+        let owner_tag = format!("pid={}\nseq={seq}\n", std::process::id());
 
         loop {
-            match try_create_lock(&lock_path) {
-                Ok(()) => return Ok(Self { path: lock_path }),
+            match try_create_lock(&lock_path, &owner_tag) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path: lock_path,
+                        owner_tag,
+                    });
+                }
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => {
                     if is_lock_stale(&lock_path, stale_age) {
                         let _ = fs::remove_file(&lock_path);
@@ -370,11 +381,13 @@ impl DaemonLock {
 
 impl Drop for DaemonLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if fs::read_to_string(&self.path).ok().as_deref() == Some(self.owner_tag.as_str()) {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
-fn try_create_lock(path: &Path) -> Result<(), std::io::Error> {
+fn try_create_lock(path: &Path, owner_tag: &str) -> Result<(), std::io::Error> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -383,7 +396,7 @@ fn try_create_lock(path: &Path) -> Result<(), std::io::Error> {
         opts.mode(0o600);
     }
     let mut file = opts.open(path)?;
-    let _ = writeln!(file, "pid={}", std::process::id());
+    file.write_all(owner_tag.as_bytes())?;
     Ok(())
 }
 

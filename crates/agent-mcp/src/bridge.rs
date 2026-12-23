@@ -182,7 +182,7 @@ async fn forward_one(
         req = req.header("mcp-session-id", sid);
     }
 
-    let mut resp = match req.send().await {
+    let resp = match req.send().await {
         Ok(r) => r,
         Err(err) => {
             if let Some(id) = req_id {
@@ -216,32 +216,7 @@ async fn forward_one(
         .to_ascii_lowercase();
 
     if content_type.starts_with("text/event-stream") {
-        let mut buf = String::new();
-        let mut data_lines: Vec<String> = Vec::new();
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(pos) = buf.find('\n') {
-                let raw_line = buf[..pos].trim_end_matches('\r').to_owned();
-                buf.drain(..=pos);
-                if raw_line.is_empty() {
-                    if !data_lines.is_empty() {
-                        let joined = data_lines.join("\n");
-                        data_lines.clear();
-                        if let Ok(val) = serde_json::from_str::<Value>(&joined) {
-                            write_stdout_frame(stdout, &val).await;
-                        }
-                    }
-                } else if let Some(rest) = raw_line.strip_prefix("data:") {
-                    data_lines.push(rest.trim_start().to_owned());
-                }
-            }
-        }
-        if !data_lines.is_empty() {
-            let joined = data_lines.join("\n");
-            if let Ok(val) = serde_json::from_str::<Value>(&joined) {
-                write_stdout_frame(stdout, &val).await;
-            }
-        }
+        forward_sse_stream(resp, req_id, stdout).await;
         return;
     }
 
@@ -269,6 +244,65 @@ async fn forward_one(
                 write_stdout_frame(stdout, &frame).await;
             }
         }
+    }
+}
+
+async fn forward_sse_stream(
+    mut resp: reqwest::Response,
+    req_id: Option<Value>,
+    stdout: &Arc<tokio::sync::Mutex<tokio::io::Stdout>>,
+) {
+    let mut buf = String::new();
+    let mut data_lines: Vec<String> = Vec::new();
+    let mut saw_final_response = false;
+    let mut stream_err: Option<String> = None;
+
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                buf.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(pos) = buf.find('\n') {
+                    let raw_line = buf[..pos].trim_end_matches('\r').to_owned();
+                    buf.drain(..=pos);
+                    if raw_line.is_empty() {
+                        if !data_lines.is_empty() {
+                            let joined = data_lines.join("\n");
+                            data_lines.clear();
+                            if let Ok(val) = serde_json::from_str::<Value>(&joined) {
+                                if req_id.is_some() && val.get("id") == req_id.as_ref() {
+                                    saw_final_response = true;
+                                }
+                                write_stdout_frame(stdout, &val).await;
+                            }
+                        }
+                    } else if let Some(rest) = raw_line.strip_prefix("data:") {
+                        data_lines.push(rest.trim_start().to_owned());
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                stream_err = Some(err.to_string());
+                break;
+            }
+        }
+    }
+    if !data_lines.is_empty() {
+        let joined = data_lines.join("\n");
+        if let Ok(val) = serde_json::from_str::<Value>(&joined) {
+            if req_id.is_some() && val.get("id") == req_id.as_ref() {
+                saw_final_response = true;
+            }
+            write_stdout_frame(stdout, &val).await;
+        }
+    }
+    if !saw_final_response && let Some(id) = req_id {
+        let detail = stream_err.map_or_else(
+            || String::from("daemon SSE stream closed before returning a response"),
+            |err| format!("daemon SSE stream interrupted: {err}"),
+        );
+        let frame = jsonrpc_error(id, -32000, &detail);
+        write_stdout_frame(stdout, &frame).await;
     }
 }
 

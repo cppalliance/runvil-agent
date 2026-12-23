@@ -319,6 +319,10 @@ impl JobRegistry {
             .unwrap_or_else(Instant::now);
 
         loop {
+            let done_fut = done_notify.notified();
+            tokio::pin!(done_fut);
+            done_fut.as_mut().enable();
+
             {
                 let rec = entry.lock().unwrap_or_else(PoisonError::into_inner);
                 if rec.state.is_terminal() {
@@ -330,7 +334,6 @@ impl JobRegistry {
                 break;
             }
 
-            let done_fut = done_notify.notified();
             let prog_fut = progress.wait_after(last_seq);
             tokio::select! {
                 biased;
