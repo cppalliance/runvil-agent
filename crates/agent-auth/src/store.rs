@@ -131,6 +131,8 @@ pub struct ResolvedSecrets {
     pub role_models: BTreeMap<String, String>,
     /// Stored `BRAVE_API_KEY` when absent from CLI/env.
     pub brave_key: Option<String>,
+    /// Stored custom `RUNVIL_GATEWAY_URL` override when configured in the store.
+    pub gateway_url: Option<String>,
     /// Stored `RUNVIL_GATEWAY_API_KEY` when absent from CLI/env.
     pub gateway_key: Option<String>,
 }
@@ -143,6 +145,7 @@ impl fmt::Debug for ResolvedSecrets {
             .field("extra_endpoints_count", &self.extra_endpoints.len())
             .field("role_models", &self.role_models)
             .field("has_brave_key", &self.brave_key.is_some())
+            .field("gateway_url", &self.gateway_url)
             .field("has_gateway_key", &self.gateway_key.is_some())
             .finish()
     }
@@ -387,7 +390,11 @@ impl CredentialStore {
         let (entry, is_custom) = self.lookup_provider(provider_or_env)?;
         let removed_secret = self.delete_stored(&entry.key_env)?;
         let mut cfg = self.load_config()?;
-        let removed_url = cfg.urls.remove(&entry.id).is_some();
+        let removed_url = if is_custom {
+            cfg.urls.remove(&entry.id).is_some()
+        } else {
+            false
+        };
         let before_custom = cfg.custom.len();
         if is_custom {
             cfg.custom.retain(|c| c.id != entry.id);
@@ -426,6 +433,12 @@ impl CredentialStore {
             .urls
             .get(&entry.id)
             .cloned()
+            .or_else(|| {
+                cfg.custom
+                    .iter()
+                    .find(|c| c.id == entry.id)
+                    .map(|c| c.base_url.clone())
+            })
             .unwrap_or_else(|| entry.base_url.clone()))
     }
 
@@ -459,6 +472,12 @@ impl CredentialStore {
         };
         let effective_base_url = read_env(&entry.url_env)
             .or_else(|| cfg.urls.get(&entry.id).cloned())
+            .or_else(|| {
+                cfg.custom
+                    .iter()
+                    .find(|c| c.id == entry.id)
+                    .map(|c| c.base_url.clone())
+            })
             .unwrap_or_else(|| entry.base_url.clone());
         let category = match entry.category {
             ProviderCategory::Frontier => "frontier",
@@ -542,6 +561,10 @@ impl CredentialStore {
                         key_env: entry.key_env.clone(),
                     });
                 }
+            } else if entry.kind == ProviderKind::Gateway
+                && let Some(url) = custom_url
+            {
+                out.gateway_url = Some(url);
             }
             if !include_store || read_env(&entry.key_env).is_some() {
                 continue;
@@ -628,6 +651,7 @@ impl CredentialStore {
                 if blob.len() <= WINCRED_BLOB_CAP && keyring_set_bytes(store, &blob).is_ok() {
                     let _ = vault.remove(CONFIG_ACCOUNT);
                 } else {
+                    let _ = keyring_delete_config(store);
                     vault.set_bytes(CONFIG_ACCOUNT, &blob)?;
                 }
                 Ok(())
@@ -679,6 +703,7 @@ impl CredentialStore {
                     let _ = vault.remove(account);
                     Ok(*kind)
                 } else {
+                    let _ = keyring_delete(store, account);
                     vault.set(account, secret)?;
                     Ok(StorageKind::EncryptedVault)
                 }
@@ -974,6 +999,37 @@ mod tests {
                 .extra_endpoints
                 .iter()
                 .any(|e| e.id == "runpod-qwen")
+        );
+
+        // Updating a custom endpoint Base URL via set_base_url reflects in effective_base_url & status_for
+        let (stale_custom_entry, _) = store.lookup_provider("runpod-qwen").expect("lookup custom");
+        store
+            .set_base_url(
+                "runpod-qwen",
+                Some("https://api.runpod.ai/v2/ep_qwen_v2/openai/v1"),
+            )
+            .expect("update custom url");
+        assert_eq!(
+            store.effective_base_url(&stale_custom_entry).expect("eff"),
+            "https://api.runpod.ai/v2/ep_qwen_v2/openai/v1"
+        );
+        assert_eq!(
+            store
+                .status_for(&stale_custom_entry, true)
+                .expect("status")
+                .effective_base_url,
+            "https://api.runpod.ai/v2/ep_qwen_v2/openai/v1"
+        );
+
+        // Removing a built-in provider's key preserves its saved Base URL override
+        store
+            .set("runpod", "rpa_builtin_secret_2222")
+            .expect("set runpod");
+        assert!(store.remove("runpod").expect("remove runpod"));
+        let runpod_entry = find_provider("runpod").expect("runpod");
+        assert_eq!(
+            store.effective_base_url(runpod_entry).expect("runpod url"),
+            "https://api.runpod.ai/v2/ep_primary/openai/v1"
         );
     }
 }

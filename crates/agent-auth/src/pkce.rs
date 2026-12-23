@@ -91,6 +91,14 @@ impl PkceSession {
         Ok(auth.into())
     }
 
+    /// Verifies `returned_state` in constant time without consuming the session.
+    pub(crate) fn matches_state(&self, returned_state: Option<&str>) -> bool {
+        let Some(candidate) = returned_state else {
+            return false;
+        };
+        constant_time_str_eq(self.state.as_bytes(), candidate.as_bytes())
+    }
+
     /// Verifies `returned_state` in constant time and exchanges `code` at
     /// `self.token_url` for a newly minted API key.
     pub(crate) async fn exchange(

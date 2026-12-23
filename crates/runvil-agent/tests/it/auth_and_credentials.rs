@@ -390,11 +390,13 @@ fn multi_provider_roles_and_models_available_run_in_one_prompt() {
         "sk-fast-222",
     );
 
-    // Store role bindings via `runvil models role` into compressed keyring blob.
+    // Also bind `creative` to a provider whose key is unconfigured ("openai/gpt-5")
+    // and verify that an unused stored role does not break the run!
     for (role, slug) in [
         ("default", "ep-fast/flash-1"),
         ("strong", "ep-strong/opus-strong"),
         ("fast", "ep-fast/flash-1"),
+        ("creative", "openai/gpt-5"),
     ] {
         let set_role = bin()
             .args(["models", "role", role, slug])

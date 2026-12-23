@@ -308,27 +308,39 @@ pub async fn login_openrouter_pkce(
             }
         };
 
-        let Some(req) = read_http_request(&mut stream).await? else {
+        let Some(req) = (match read_http_request(&mut stream).await {
+            Ok(Some(req)) => Some(req),
+            Ok(None) | Err(_) => None,
+        }) else {
             continue;
         };
-        let parsed = parse_target_url(port, &req.target)?;
+        let Ok(parsed) = parse_target_url(port, &req.target) else {
+            continue;
+        };
         if parsed.path() != "/oauth/openrouter/callback" {
             let resp = html_response(404, "Not Found", "<p>Not found.</p>");
             let _ = write_http_response(&mut stream, &resp).await;
             continue;
         }
         let params: BTreeMap<_, _> = parsed.query_pairs().into_owned().collect();
-        let Some(code) = params.get("code") else {
+        let Some(code) = params.get("code").filter(|c| !c.trim().is_empty()) else {
             let resp = html_response(
                 400,
                 "Bad Request",
-                "<p>Missing authorization code. Return to terminal and retry.</p>",
+                "<p>Missing authorization code. Waiting for approval callback...</p>",
             );
             let _ = write_http_response(&mut stream, &resp).await;
-            return Err(AuthError::OAuth(String::from(
-                "OpenRouter callback did not provide a `code` parameter",
-            )));
+            continue;
         };
+        if !session.matches_state(params.get("state").map(String::as_str)) {
+            let resp = html_response(
+                400,
+                "Bad Request",
+                "<p>State mismatch on callback. Waiting for matching session...</p>",
+            );
+            let _ = write_http_response(&mut stream, &resp).await;
+            continue;
+        }
 
         match session
             .exchange(code, params.get("state").map(String::as_str))
@@ -691,23 +703,28 @@ fn handle_oauth_start(state: &ServerState) -> HttpResponse {
 
 async fn handle_oauth_callback(target_url: &Url, state: &ServerState) -> HttpResponse {
     let params: BTreeMap<_, _> = target_url.query_pairs().into_owned().collect();
+    let Some(code) = params.get("code").filter(|c| !c.trim().is_empty()) else {
+        return redirect_to_console(state, "openrouter_err");
+    };
+    let returned_state = params.get("state").map(String::as_str);
     let session = {
         let mut slot = state
             .pkce
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        slot.take()
+        if slot
+            .as_ref()
+            .is_some_and(|pending| pending.matches_state(returned_state))
+        {
+            slot.take()
+        } else {
+            None
+        }
     };
     let Some(session) = session else {
         return redirect_to_console(state, "openrouter_err");
     };
-    let Some(code) = params.get("code") else {
-        return redirect_to_console(state, "openrouter_err");
-    };
-    match session
-        .exchange(code, params.get("state").map(String::as_str))
-        .await
-    {
+    match session.exchange(code, returned_state).await {
         Ok(minted) => {
             if state.store.set("openrouter", &minted).is_ok() {
                 redirect_to_console(state, "openrouter_ok")

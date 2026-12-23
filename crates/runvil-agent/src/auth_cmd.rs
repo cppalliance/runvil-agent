@@ -110,7 +110,11 @@ pub(crate) fn inject_stored_credentials(
         if role == "default" && explicit_cli_or_env_model {
             continue;
         }
-        request.model.role_models.entry(role).or_insert(target);
+        request
+            .model
+            .stored_role_models
+            .entry(role)
+            .or_insert(target);
     }
 
     for (env_name, secret) in resolved.provider_keys {
@@ -127,13 +131,23 @@ pub(crate) fn inject_stored_credentials(
         redactor.add_secret(&brave);
         request.model.brave_key = Some(brave);
     }
-    let has_explicit_gateway_url = request
+    if request.model.stored_gateway_url.is_none() {
+        request
+            .model
+            .stored_gateway_url
+            .clone_from(&resolved.gateway_url);
+    }
+    let has_gateway_url = request
         .model
         .gateway_url
         .as_deref()
         .is_some_and(|v| !v.is_empty())
+        || resolved
+            .gateway_url
+            .as_deref()
+            .is_some_and(|v| !v.is_empty())
         || std::env::var("RUNVIL_GATEWAY_URL").is_ok_and(|v| !v.is_empty());
-    if has_explicit_gateway_url
+    if has_gateway_url
         && request.model.gateway_key.is_none()
         && let Some(gw_key) = resolved.gateway_key
     {

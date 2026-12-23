@@ -53,10 +53,14 @@ pub struct ModelOptions {
     pub offline: bool,
     /// Explicit `--model` override (`<provider>/<model>` or gateway model id).
     pub model: Option<String>,
-    /// Per-role model overrides (`role_name -> <provider>/<model>` or gateway model).
+    /// Explicit `--role` CLI overrides (`role_name -> <provider>/<model>` or gateway model).
     pub role_models: BTreeMap<String, String>,
+    /// Stored role bindings from the credential store (`role_name -> <provider>/<model>`).
+    pub stored_role_models: BTreeMap<String, String>,
     /// Explicit `--gateway-url` override.
     pub gateway_url: Option<String>,
+    /// Stored custom gateway URL override from the credential store.
+    pub stored_gateway_url: Option<String>,
     /// Explicit `--gateway-key` bearer token override.
     pub gateway_key: Option<String>,
     /// Explicit `--brave-key` override for direct Brave Search.
@@ -210,12 +214,18 @@ pub(super) async fn resolve_broker(
         .is_some_and(|value| !value.is_empty())
         || non_empty_env("RUNVIL_GATEWAY_URL").is_some();
 
-    let parsed_roles = parse_role_entries(&options.role_models)?;
+    let cli_roles = parse_role_entries(&options.role_models)?;
+    let stored_roles = parse_role_entries(&options.stored_role_models)?;
 
     if options.offline {
         let selected_model = raw_model.map(ModelId::gateway).transpose()?;
         let mut gw_roles = BTreeMap::new();
-        for (role, raw) in parsed_roles {
+        for (role, raw) in &stored_roles {
+            if let Ok(id) = ModelId::gateway(raw) {
+                gw_roles.insert(*role, id);
+            }
+        }
+        for (role, raw) in cli_roles {
             gw_roles.insert(role, ModelId::gateway(raw)?);
         }
         return Ok(BrokerResolution {
@@ -229,7 +239,8 @@ pub(super) async fn resolve_broker(
     if !explicit_gateway_url
         && let Some(direct_res) = resolve_direct_composite(
             raw_model.as_deref(),
-            &parsed_roles,
+            &cli_roles,
+            &stored_roles,
             options,
             search_rps,
             web_search_cell,
@@ -241,14 +252,27 @@ pub(super) async fn resolve_broker(
 
     let selected_model = raw_model.map(ModelId::gateway).transpose()?;
     let mut gw_roles = BTreeMap::new();
-    for (role, raw) in parsed_roles {
+    for (role, raw) in stored_roles {
+        if !is_direct_slug(&raw, options)
+            && let Ok(id) = ModelId::gateway(raw)
+        {
+            gw_roles.insert(role, id);
+        }
+    }
+    for (role, raw) in cli_roles {
         gw_roles.insert(role, ModelId::gateway(raw)?);
     }
-    let gateway = resolve_gateway(
-        options.gateway_url.as_deref(),
-        options.gateway_key.as_deref(),
-    )
-    .await?;
+    let effective_gw_url = options
+        .gateway_url
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            options
+                .stored_gateway_url
+                .as_deref()
+                .filter(|v| !v.is_empty())
+        });
+    let gateway = resolve_gateway(effective_gw_url, options.gateway_key.as_deref()).await?;
     if let Some(key) = gateway.key() {
         redactor.add_secret(key.expose_secret());
     }
@@ -298,15 +322,17 @@ fn parse_role_entries(
 
 fn resolve_direct_composite(
     raw_model: Option<&str>,
-    parsed_roles: &[(ModelRole, String)],
+    cli_roles: &[(ModelRole, String)],
+    stored_roles: &[(ModelRole, String)],
     options: &ModelOptions,
     search_rps: Option<f64>,
     web_search_cell: &OnceLock<WebSearchResource>,
     redactor: &mut Redactor,
 ) -> Result<Option<BrokerResolution>, Error> {
     let primary_is_direct = raw_model.is_some_and(|s| is_direct_slug(s, options));
-    let any_role_is_direct = parsed_roles.iter().any(|(_, s)| is_direct_slug(s, options));
-    if !primary_is_direct && !any_role_is_direct {
+    let cli_role_is_direct = cli_roles.iter().any(|(_, s)| is_direct_slug(s, options));
+    let stored_role_is_direct = stored_roles.iter().any(|(_, s)| is_direct_slug(s, options));
+    if !primary_is_direct && !cli_role_is_direct && !stored_role_is_direct {
         return Ok(None);
     }
 
@@ -343,9 +369,32 @@ fn resolve_direct_composite(
     };
 
     let mut role_models = BTreeMap::new();
-    for (role, slug) in parsed_roles {
+    let mut stored_fallback_err: Option<Error> = None;
+    for (role, slug) in stored_roles {
+        if cli_roles.iter().any(|(r, _)| r == role) || !is_direct_slug(slug, options) {
+            continue;
+        }
+        match register_slug(slug) {
+            Ok(id) => {
+                role_models.insert(*role, id);
+            }
+            Err(err) => {
+                if stored_fallback_err.is_none() {
+                    stored_fallback_err = Some(err);
+                }
+            }
+        }
+    }
+    for (role, slug) in cli_roles {
         let id = register_slug(slug)?;
         role_models.insert(*role, id);
+    }
+
+    if selected_model.is_none() && role_models.is_empty() {
+        if let Some(err) = stored_fallback_err {
+            return Err(err);
+        }
+        return Ok(None);
     }
 
     if let Some(resource) =
