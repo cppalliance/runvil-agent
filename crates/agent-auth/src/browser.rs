@@ -5,32 +5,34 @@ use std::process::{Command, Stdio};
 
 use url::Url;
 
-use crate::error::AuthError;
+use crate::Error;
+use crate::error::io_error;
 
 /// Opens a validated `http` or `https` URL in the user's default system browser.
 ///
 /// # Errors
-/// Returns [`AuthError::InvalidUrl`] if `raw_url` is not a clean `http(s)` URL,
-/// or [`AuthError::Io`] if no platform launcher could be spawned.
-pub(crate) fn open_browser(raw_url: &str) -> Result<(), AuthError> {
-    let parsed = Url::parse(raw_url).map_err(|err| AuthError::InvalidUrl(err.to_string()))?;
+/// Returns an error for invalid URLs or unavailable platform launchers.
+pub(crate) fn open_browser(raw_url: &str) -> Result<(), Error> {
+    let parsed =
+        Url::parse(raw_url).map_err(|_| Error::setup("invalid_url", "invalid browser URL"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(AuthError::InvalidUrl(format!(
-            "refusing to open non-http(s) URL scheme `{}`",
-            parsed.scheme()
-        )));
+        return Err(Error::setup(
+            "invalid_url",
+            "browser URL must use HTTP or HTTPS",
+        ));
     }
     let clean = parsed.as_str();
     if clean.chars().any(char::is_control) {
-        return Err(AuthError::InvalidUrl(String::from(
+        return Err(Error::setup(
+            "invalid_url",
             "URL contains control characters",
-        )));
+        ));
     }
-    launch_platform_browser(clean)
+    launch_platform_browser(clean).map_err(io_error("could not launch the browser"))
 }
 
 #[cfg(target_os = "windows")]
-fn launch_platform_browser(url: &str) -> Result<(), AuthError> {
+fn launch_platform_browser(url: &str) -> io::Result<()> {
     Command::new("rundll32.exe")
         .arg("url.dll,FileProtocolHandler")
         .arg(url)
@@ -42,7 +44,7 @@ fn launch_platform_browser(url: &str) -> Result<(), AuthError> {
 }
 
 #[cfg(target_os = "macos")]
-fn launch_platform_browser(url: &str) -> Result<(), AuthError> {
+fn launch_platform_browser(url: &str) -> io::Result<()> {
     Command::new("open")
         .arg(url)
         .stdin(Stdio::null())
@@ -53,7 +55,7 @@ fn launch_platform_browser(url: &str) -> Result<(), AuthError> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn launch_platform_browser(url: &str) -> Result<(), AuthError> {
+fn launch_platform_browser(url: &str) -> io::Result<()> {
     if std::env::var_os("WSL_DISTRO_NAME").is_some()
         && Command::new("wslview")
             .arg(url)
@@ -75,26 +77,31 @@ fn launch_platform_browser(url: &str) -> Result<(), AuthError> {
 }
 
 #[cfg(not(any(target_os = "windows", unix)))]
-fn launch_platform_browser(_url: &str) -> Result<(), AuthError> {
-    Err(AuthError::Io(io::Error::new(
+fn launch_platform_browser(_url: &str) -> io::Result<()> {
+    Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "opening a browser is unsupported on this platform",
-    )))
+    ))
 }
 
 /// Reads a single secret line either from piped `stdin` (`from_stdin == true`)
 /// or via masked TTY input (`rpassword::prompt_password`).
 ///
 /// # Errors
-/// Returns [`AuthError::Io`] on terminal or `stdin` read errors.
-pub fn read_secret_line(prompt: &str, from_stdin: bool) -> Result<String, AuthError> {
+/// Returns an I/O error if the prompt or credential cannot be read or written.
+pub fn read_secret_line(prompt: &str, from_stdin: bool) -> Result<String, Error> {
     if from_stdin {
         let mut line = String::new();
-        io::stdin().lock().read_line(&mut line)?;
+        io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(io_error("could not read the key from stdin"))?;
         return Ok(line);
     }
-    eprint!("{prompt}");
-    io::stderr().flush()?;
-    let secret = rpassword::read_password()?;
-    Ok(secret)
+    let mut stderr = io::stderr().lock();
+    write!(stderr, "{prompt}")
+        .and_then(|()| stderr.flush())
+        .map_err(io_error("could not display the key prompt"))?;
+    drop(stderr);
+    rpassword::read_password().map_err(io_error("could not read the key from the terminal"))
 }

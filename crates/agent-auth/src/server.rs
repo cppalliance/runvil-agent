@@ -2,11 +2,12 @@
 //! listener.
 
 use std::collections::BTreeMap;
-#[cfg(test)]
+use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use runvil_client::ErrorCode;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -15,13 +16,14 @@ use tokio::time;
 use url::Url;
 
 use crate::browser::open_browser;
-use crate::catalog::find_provider;
-use crate::endpoints::CustomDialect;
-use crate::error::AuthError;
+use crate::error::io_error;
 use crate::pkce::{PkceSession, constant_time_str_eq};
-use crate::store::{CredentialStatus, CredentialStore, StorageKind};
-use crate::vault::{fill_random, hex_encode};
+use crate::random;
 use crate::verify::{ProviderModels, VerifyOutcome, discover_models, verify_credential};
+use crate::{
+    CredentialStatus, CredentialStore, CustomDialect, Error, ProviderEntry, StorageKind,
+    find_provider,
+};
 
 const UI_HTML: &str = include_str!("ui.html");
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -59,7 +61,6 @@ impl Default for ConsoleOptions {
 }
 
 /// Running loopback console handle for programmatic inspection and tests.
-#[derive(Debug)]
 pub(crate) struct ConsoleHandle {
     #[cfg(test)]
     addr: SocketAddr,
@@ -190,21 +191,28 @@ struct OAuthStartPayload {
     authorize_url: String,
 }
 
+async fn bind_loopback() -> Result<(TcpListener, SocketAddr), Error> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(io_error("could not bind the loopback listener"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(io_error("could not read the loopback address"))?;
+    Ok((listener, addr))
+}
+
 pub(crate) async fn start_console(
     store: CredentialStore,
     options: ConsoleOptions,
-) -> Result<ConsoleHandle, AuthError> {
-    let mut token_bytes = [0_u8; 24];
-    fill_random(&mut token_bytes)?;
-    let session_token = hex_encode(&token_bytes);
+) -> Result<ConsoleHandle, Error> {
+    let session_token = random::session_token()?;
 
     let focus = match options.focus.as_deref() {
         Some(raw) if !raw.trim().is_empty() => Some(store.lookup_provider(raw)?.0.id),
         _ => None,
     };
 
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
+    let (listener, addr) = bind_loopback().await?;
     let port = addr.port();
 
     let url = match &focus {
@@ -247,8 +255,8 @@ pub(crate) async fn start_console(
 /// or `options.idle_timeout` elapses. Prints the clickable URL to `stderr`.
 ///
 /// # Errors
-/// Returns [`AuthError`] if binding the loopback socket fails.
-pub async fn run_console(store: CredentialStore, options: ConsoleOptions) -> Result<(), AuthError> {
+/// Returns an error if the console cannot resolve its focus or start a session.
+pub async fn run_console(store: CredentialStore, options: ConsoleOptions) -> Result<(), Error> {
     let handle = start_console(store, options).await?;
     eprintln!("Runvil Credentials Console listening at:");
     eprintln!("  {}", handle.url());
@@ -267,24 +275,25 @@ pub async fn run_console(store: CredentialStore, options: ConsoleOptions) -> Res
 /// minted key under `OPENROUTER_API_KEY`.
 ///
 /// # Errors
-/// Returns [`AuthError`] on socket, timeout, CSRF state, or exchange failure.
+/// Returns an error on socket, timeout, CSRF state, exchange or storage failure.
 pub async fn login_openrouter_pkce(
     store: &CredentialStore,
     auto_open: bool,
     authorize_override: Option<&str>,
     token_override: Option<&str>,
-) -> Result<StorageKind, AuthError> {
+) -> Result<StorageKind, Error> {
     let entry = find_provider("openrouter")?;
     let Some(oauth) = &entry.oauth else {
-        return Err(AuthError::OAuth(String::from(
+        return Err(Error::from_text(
+            ErrorCode::Unavailable,
             "OpenRouter OAuth metadata missing from providers.toml",
-        )));
+        ));
     };
     let authorize_base = authorize_override.unwrap_or(&oauth.authorize_url);
     let token_url = token_override.unwrap_or(&oauth.token_url).to_owned();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
+    let (listener, addr) = bind_loopback().await?;
+    let port = addr.port();
     let callback_base = format!("http://127.0.0.1:{port}/oauth/openrouter/callback");
 
     let session = PkceSession::generate(token_url)?;
@@ -301,20 +310,18 @@ pub async fn login_openrouter_pkce(
         let accept_fut = listener.accept();
         let (mut stream, _) = tokio::select! {
             res = time::timeout_at(deadline, accept_fut) => {
-                res.map_err(|_| AuthError::OAuth(String::from("timed out waiting for browser callback")))??
+                res.map_err(|_| Error::from_text(ErrorCode::Timeout, "timed out waiting for browser callback"))?
+                    .map_err(io_error("could not accept browser callback"))?
             }
             _ = tokio::signal::ctrl_c() => {
-                return Err(AuthError::OAuth(String::from("canceled by Ctrl+C")));
+                return Err(Error::canceled());
             }
         };
 
-        let Some(req) = (match read_http_request(&mut stream).await {
-            Ok(Some(req)) => Some(req),
-            Ok(None) | Err(_) => None,
-        }) else {
+        let Ok(Some(req)) = read_http_request(&mut stream).await else {
             continue;
         };
-        let Ok(parsed) = parse_target_url(port, &req.target) else {
+        let Some(parsed) = parse_target_url(port, &req.target) else {
             continue;
         };
         if parsed.path() != "/oauth/openrouter/callback" {
@@ -400,7 +407,7 @@ async fn accept_loop(
     }
 }
 
-async fn handle_connection(mut stream: TcpStream, state: ServerState) -> Result<(), AuthError> {
+async fn handle_connection(mut stream: TcpStream, state: ServerState) -> io::Result<()> {
     let Some(req) = read_http_request(&mut stream).await? else {
         return Ok(());
     };
@@ -412,7 +419,7 @@ async fn dispatch_request(req: &RawRequest, state: &ServerState) -> HttpResponse
     if !valid_host_header(&req.headers, state.port) {
         return json_error(403, "Forbidden", "invalid Host header");
     }
-    let Ok(target_url) = parse_target_url(state.port, &req.target) else {
+    let Some(target_url) = parse_target_url(state.port, &req.target) else {
         return json_error(400, "Bad Request", "malformed request URI");
     };
     let path = target_url.path();
@@ -546,23 +553,18 @@ async fn handle_create_custom(body: &[u8], state: &ServerState) -> HttpResponse 
         Ok(entry) => entry,
         Err(err) => return json_error(400, "Bad Request", &err.to_string()),
     };
-    let verify = if parsed.verify
-        && let Some(ref key) = parsed.value.filter(|v| !v.trim().is_empty())
-    {
-        verify_credential(&entry, key, Some(&entry.base_url))
-            .await
-            .ok()
-    } else {
-        None
-    };
-    match state.store.status_for(&entry, true) {
-        Ok(status) => json_ok(&SavePayload {
-            stored_in: state.store.storage_kind().label(),
-            status,
-            verify,
-        }),
-        Err(err) => json_error(500, "Internal Server Error", &err.to_string()),
-    }
+    let key = parsed
+        .value
+        .filter(|v| parsed.verify && !v.trim().is_empty());
+    saved_response(
+        &state.store,
+        &entry,
+        true,
+        state.store.storage_kind(),
+        key.as_deref(),
+        Some(&entry.base_url),
+    )
+    .await
 }
 
 async fn handle_put_credential(id: &str, body: &[u8], state: &ServerState) -> HttpResponse {
@@ -572,16 +574,21 @@ async fn handle_put_credential(id: &str, body: &[u8], state: &ServerState) -> Ht
     let Ok(parsed) = serde_json::from_slice::<SaveRequest>(body) else {
         return json_error(400, "Bad Request", "expected JSON object");
     };
-    if let Some(ref url_field) = parsed.base_url
-        && let Err(err) = state.store.set_base_url(&entry.id, Some(url_field))
-    {
-        return json_error(400, "Bad Request", &err.to_string());
-    }
     let trimmed_val = parsed
         .value
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty());
+    if let Some(secret) = trimmed_val
+        && let Err(err) = runvil_keys::validate_secret(secret)
+    {
+        return json_error(400, "Bad Request", &err.message);
+    }
+    if let Some(ref url_field) = parsed.base_url
+        && let Err(err) = state.store.set_base_url(&entry.id, Some(url_field))
+    {
+        return json_error(400, "Bad Request", &err.message);
+    }
     let stored_kind = match trimmed_val {
         Some(secret) => match state.store.set(&entry.id, secret) {
             Ok(kind) => kind,
@@ -590,34 +597,56 @@ async fn handle_put_credential(id: &str, body: &[u8], state: &ServerState) -> Ht
         None if parsed.base_url.is_some() => state.store.storage_kind(),
         None => return json_error(400, "Bad Request", "provide an API key or Base URL to save"),
     };
-    let effective_url = state.store.effective_base_url(&entry).ok();
-    let verify = if parsed.verify {
-        let key_for_probe = match trimmed_val {
-            Some(k) => Some(k.to_owned()),
-            None => state
-                .store
-                .resolve_entry(&entry)
-                .ok()
-                .flatten()
-                .map(|(k, _)| k),
-        };
-        match key_for_probe {
-            Some(k) => verify_credential(&entry, &k, effective_url.as_deref())
-                .await
-                .ok(),
-            None => None,
+    let stored = if parsed.verify && trimmed_val.is_none() {
+        match state.store.resolve_entry(&entry) {
+            Ok(value) => value.map(|(secret, _)| secret),
+            Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
         }
     } else {
         None
     };
-    match state.store.status_for(&entry, is_custom) {
-        Ok(status) => json_ok(&SavePayload {
-            stored_in: stored_kind.label(),
-            status,
-            verify,
-        }),
-        Err(err) => json_error(500, "Internal Server Error", &err.to_string()),
-    }
+    let key = trimmed_val.or(stored.as_deref()).filter(|_| parsed.verify);
+    saved_response(
+        &state.store,
+        &entry,
+        is_custom,
+        stored_kind,
+        key,
+        parsed.base_url.as_deref(),
+    )
+    .await
+}
+
+async fn saved_response(
+    store: &CredentialStore,
+    entry: &ProviderEntry,
+    is_custom: bool,
+    stored_kind: StorageKind,
+    key_for_probe: Option<&str>,
+    submitted_url: Option<&str>,
+) -> HttpResponse {
+    let status = match store.status_for(entry, is_custom) {
+        Ok(status) => status,
+        Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
+    };
+    // The submitted destination can differ from the environment override
+    // shown in status. A test of the submitted key belongs to that destination.
+    let probe_url = submitted_url
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or(&status.effective_base_url);
+    let verify = match key_for_probe {
+        Some(key) => Some(
+            verify_credential(entry, key, probe_url)
+                .await
+                .unwrap_or_else(|err| VerifyOutcome::Unreachable { message: err.prose }),
+        ),
+        None => None,
+    };
+    json_ok(&SavePayload {
+        stored_in: stored_kind.label(),
+        status,
+        verify,
+    })
 }
 
 fn handle_delete_credential(id: &str, state: &ServerState) -> HttpResponse {
@@ -652,13 +681,14 @@ async fn handle_verify_credential(id: &str, body: &[u8], state: &ServerState) ->
             Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
         },
     };
-    let stored_url = state.store.effective_base_url(&entry).ok();
-    let url_override = parsed
-        .base_url
-        .as_deref()
-        .filter(|u| !u.trim().is_empty())
-        .or(stored_url.as_deref());
-    match verify_credential(&entry, &candidate, url_override).await {
+    let base_url = match parsed.base_url.filter(|url| !url.trim().is_empty()) {
+        Some(url) => url,
+        None => match state.store.effective_base_url(&entry) {
+            Ok(url) => url,
+            Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
+        },
+    };
+    match verify_credential(&entry, &candidate, &base_url).await {
         Ok(outcome) => json_ok(&outcome),
         Err(err) => json_error(400, "Bad Request", &err.to_string()),
     }
@@ -757,14 +787,11 @@ fn valid_host_header(headers: &BTreeMap<String, String>, port: u16) -> bool {
     host == &format!("127.0.0.1:{port}")
 }
 
-fn parse_target_url(port: u16, target: &str) -> Result<Url, AuthError> {
+fn parse_target_url(port: u16, target: &str) -> Option<Url> {
     if !target.starts_with('/') {
-        return Err(AuthError::InvalidUrl(String::from(
-            "expected origin-form path",
-        )));
+        return None;
     }
-    Url::parse(&format!("http://127.0.0.1:{port}{target}"))
-        .map_err(|err| AuthError::InvalidUrl(err.to_string()))
+    Url::parse(&format!("http://127.0.0.1:{port}{target}")).ok()
 }
 
 fn html_response(status: u16, reason: &'static str, html: &str) -> HttpResponse {
@@ -803,7 +830,7 @@ fn json_error(status: u16, reason: &'static str, message: &str) -> HttpResponse 
     }
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> Result<Option<RawRequest>, AuthError> {
+async fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<RawRequest>> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0_u8; 2048];
     let header_end = loop {
@@ -812,36 +839,33 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<RawRequest>,
             if buf.is_empty() {
                 return Ok(None);
             }
-            return Err(AuthError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
                 "incomplete HTTP request headers",
-            )));
+            ));
         }
         buf.extend_from_slice(&chunk[..read]);
         if let Some(pos) = find_header_end(&buf) {
             break pos;
         }
         if buf.len() > MAX_HEADER_BYTES {
-            return Err(AuthError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
                 "HTTP request headers exceed 16 KiB limit",
-            )));
+            ));
         }
     };
 
     let mut headers_storage = [httparse::EMPTY_HEADER; 64];
     let mut parsed = httparse::Request::new(&mut headers_storage);
-    let status = parsed.parse(&buf[..header_end]).map_err(|err| {
-        AuthError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("invalid HTTP request: {err}"),
-        ))
-    })?;
+    let status = parsed
+        .parse(&buf[..header_end])
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     if status.is_partial() {
-        return Err(AuthError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
             "partial HTTP headers",
-        )));
+        ));
     }
 
     let method = parsed.method.unwrap_or("GET").to_owned();
@@ -858,20 +882,20 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<RawRequest>,
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
     if content_len > MAX_BODY_BYTES {
-        return Err(AuthError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
             "HTTP request body exceeds 32 KiB limit",
-        )));
+        ));
     }
 
     let mut body = buf[header_end..].to_vec();
     while body.len() < content_len {
         let read = stream.read(&mut chunk).await?;
         if read == 0 {
-            return Err(AuthError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
                 "truncated HTTP request body",
-            )));
+            ));
         }
         body.extend_from_slice(&chunk[..read]);
     }
@@ -891,7 +915,7 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
         .map(|idx| idx + 4)
 }
 
-async fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> Result<(), AuthError> {
+async fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> io::Result<()> {
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
         resp.status,
@@ -908,8 +932,7 @@ async fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> Res
     head.push_str("\r\n");
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(&resp.body).await?;
-    stream.flush().await?;
-    Ok(())
+    stream.flush().await
 }
 
 #[cfg(test)]
@@ -922,8 +945,49 @@ mod tests {
     use tokio::net::TcpListener;
     use url::Url;
 
-    use super::{ConsoleOptions, start_console};
-    use crate::store::CredentialStore;
+    use super::{ConsoleOptions, saved_response, start_console};
+    use crate::{CredentialStore, CustomDialect};
+
+    #[tokio::test]
+    async fn save_probes_the_submitted_url_even_when_status_reports_a_different_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let probe = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = super::read_http_request(&mut stream)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.target, "/v1/models");
+            assert_eq!(request.headers["authorization"], "Bearer test-only");
+            let response = super::json_ok(&serde_json::json!({"data": []}));
+            super::write_http_response(&mut stream, &response)
+                .await
+                .unwrap();
+        });
+        let store = CredentialStore::in_memory();
+        let entry = store
+            .upsert_custom_endpoint(
+                "local-probe",
+                "Local",
+                "http://127.0.0.1:1/unselected",
+                CustomDialect::Openai,
+                None,
+            )
+            .unwrap();
+        let response = saved_response(
+            &store,
+            &entry,
+            true,
+            store.storage_kind(),
+            Some("test-only"),
+            Some(&base),
+        )
+        .await;
+        let result: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(result["verify"]["status"], "valid");
+        probe.await.unwrap();
+    }
 
     #[tokio::test]
     async fn console_enforces_csrf_token_host_origin_and_never_echoes_raw_secrets() {

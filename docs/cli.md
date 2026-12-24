@@ -85,7 +85,7 @@ Routing priority order on live runs:
 3. Explicit Gateway - `--gateway-url <URL>` (or `RUNVIL_GATEWAY_URL`), with `--gateway-key <KEY>` (or `RUNVIL_GATEWAY_API_KEY`).
 4. Local Gateway discovery - reads `<home>/.runvil/run/gateway.json`.
 
-Built-in direct provider prefixes (`providers.toml`):
+Built-in direct provider prefixes (from `providers.toml` in `runvil-keys`):
 
 | Prefix | Env Var |
 |---|---|
@@ -125,11 +125,11 @@ Credentials and role/endpoint settings store directly in the native OS keyring (
 | `login [<PROVIDER>] [--no-open]` | Launch the local `127.0.0.1` Runvil Credentials & Roles Console (or 1-click PKCE when `<PROVIDER>` is `openrouter`). |
 | `auth [ui] [--focus <PROVIDER>] [--no-open]` | Launch the local `127.0.0.1` browser console. |
 | `auth status [--json]` | Show active keystore backend, source (`env`, `keyring`, `vault`, `unset`), and masked hints. |
-| `auth set <PROVIDER> [--url <URL>] [--stdin] [--verify]` | Store or replace an API key (and optional Base URL) via masked TTY prompt or `--stdin`. |
+| `auth set <PROVIDER> [--url <URL>] [--stdin] [--verify]` | Store a key from a masked prompt or stdin. Verification uses the supplied URL first, otherwise the provider's effective URL. A rejected probe leaves the saved key and URL unchanged. |
 | `auth add-endpoint <ID> --url <URL> [--name <TITLE>] [--dialect <openai\|anthropic\|gemini>] [--stdin]` | Register or update a custom endpoint usable via `--model <ID>/<MODEL>`. |
 | `auth remove <PROVIDER>` | Delete a stored key (and custom endpoint when user-defined). |
 | `auth test [<PROVIDER>] [--json]` | Probe one or all configured credentials against their upstream `/models` or search endpoints. |
-| `auth login openrouter [--no-open]` | Mint and save an `OPENROUTER_API_KEY` in one click via browser OAuth PKCE. |
+| `auth login openrouter [--no-open]` | Mint and save an `OPENROUTER_API_KEY` via browser OAuth PKCE. Ctrl+C while waiting for the callback exits with code `4`. |
 
 ## Plugins, Web Search, Journal, and Inspection
 

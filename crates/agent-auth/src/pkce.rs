@@ -6,14 +6,15 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use reqwest::Client;
+use runvil_client::ErrorCode;
+use runvil_keys::validate_secret;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 use url::Url;
 
-use crate::error::AuthError;
-use crate::store::validate_secret;
-use crate::vault::fill_random;
+use crate::Error;
+use crate::random::fill_random;
 
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -29,10 +30,7 @@ pub(crate) struct PkceSession {
 
 impl std::fmt::Debug for PkceSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PkceSession")
-            .field("challenge", &self.challenge)
-            .field("token_url", &self.token_url)
-            .finish_non_exhaustive()
+        f.debug_struct("PkceSession").finish_non_exhaustive()
     }
 }
 
@@ -51,7 +49,7 @@ struct OpenRouterKeyExchangeResponse {
 impl PkceSession {
     /// Generates a fresh 32-byte `code_verifier`, its `S256` `code_challenge`,
     /// and a 16-byte random `state` nonce.
-    pub(crate) fn generate(token_url: String) -> Result<Self, AuthError> {
+    pub(crate) fn generate(token_url: String) -> Result<Self, Error> {
         let mut verifier_bytes = [0_u8; 32];
         fill_random(&mut verifier_bytes)?;
         let verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
@@ -77,13 +75,13 @@ impl PkceSession {
         &self,
         authorize_url: &str,
         callback_base_url: &str,
-    ) -> Result<String, AuthError> {
-        let mut cb =
-            Url::parse(callback_base_url).map_err(|err| AuthError::InvalidUrl(err.to_string()))?;
+    ) -> Result<String, Error> {
+        let mut cb = Url::parse(callback_base_url)
+            .map_err(|_| Error::setup("invalid_url", "invalid OAuth callback URL"))?;
         cb.query_pairs_mut().append_pair("state", &self.state);
 
-        let mut auth =
-            Url::parse(authorize_url).map_err(|err| AuthError::InvalidUrl(err.to_string()))?;
+        let mut auth = Url::parse(authorize_url)
+            .map_err(|_| Error::setup("invalid_url", "invalid OAuth authorization URL"))?;
         auth.query_pairs_mut()
             .append_pair("callback_url", cb.as_str())
             .append_pair("code_challenge", &self.challenge)
@@ -105,29 +103,28 @@ impl PkceSession {
         &self,
         code: &str,
         returned_state: Option<&str>,
-    ) -> Result<String, AuthError> {
+    ) -> Result<String, Error> {
         let trimmed_code = code.trim();
         if trimmed_code.is_empty() {
-            return Err(AuthError::OAuth(String::from(
-                "callback did not include an authorization `code`",
-            )));
+            return Err(Error::from_text(
+                ErrorCode::Rejected,
+                "OAuth callback omitted the authorization code",
+            ));
         }
-        let Some(candidate_state) = returned_state else {
-            return Err(AuthError::OAuth(String::from(
-                "callback missing OAuth `state` parameter",
-            )));
-        };
-        if !constant_time_str_eq(self.state.as_bytes(), candidate_state.as_bytes()) {
-            return Err(AuthError::OAuth(String::from(
-                "OAuth `state` mismatch; aborting exchange",
-            )));
+        if !self.matches_state(returned_state) {
+            return Err(Error::from_text(
+                ErrorCode::Rejected,
+                "missing or incorrect OAuth state",
+            ));
         }
 
         let client = Client::builder()
             .timeout(EXCHANGE_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|err| AuthError::OAuth(err.to_string()))?;
+            .map_err(|_| {
+                Error::from_text(ErrorCode::Transport, "could not create the OAuth client")
+            })?;
 
         let body = OpenRouterKeyExchangeRequest {
             code: trimmed_code,
@@ -140,20 +137,26 @@ impl PkceSession {
             .json(&body)
             .send()
             .await
-            .map_err(|err| AuthError::OAuth(format!("token exchange request failed: {err}")))?;
+            .map_err(|err| {
+                let code = if err.is_timeout() {
+                    ErrorCode::Timeout
+                } else {
+                    ErrorCode::Transport
+                };
+                Error::from_text(code, "could not reach the OAuth token endpoint")
+            })?;
 
         let status = response.status();
         if !status.is_success() {
-            return Err(AuthError::OAuth(format!(
-                "token endpoint returned HTTP {}",
-                status.as_u16()
-            )));
+            return Err(Error::from_text(
+                ErrorCode::Rejected,
+                format!("OAuth token endpoint returned HTTP {}", status.as_u16()),
+            ));
         }
 
-        let parsed: OpenRouterKeyExchangeResponse = response
-            .json()
-            .await
-            .map_err(|err| AuthError::OAuth(format!("invalid token response JSON: {err}")))?;
+        let parsed: OpenRouterKeyExchangeResponse = response.json().await.map_err(|_| {
+            Error::from_text(ErrorCode::MalformedResponse, "invalid OAuth token response")
+        })?;
 
         let validated = validate_secret(&parsed.key)?;
         Ok(validated.to_owned())

@@ -25,7 +25,7 @@ $work = (New-Item -ItemType Directory -Force prompts/_work/help-candidate).FullN
 & $exe doc practices
 ```
 
-Before editing, save the baseline in `$work` under a unique name. Keep `round18.exe` as the original pre-fix reference. Keep scratch prompts and journals in separate directories under `prompts/_work`. The scratch workspace is ignored by Git. If the scratch manifest is missing, copy the Agent workspace there without `target` or `prompts/_work`, redirect only the eight Core, Standard, URL and Web dependencies to sibling Cargo paths, and generate the scratch lockfile. Keep `runvil-plugin-sdk` at the shared Git revision. Before the first scratch build of a session, sync all tracked files under `crates/` and `docs/` plus `providers.toml` from Agent. Preserve the scratch root manifest and lockfile. Sync changed files on later builds.
+Before editing, save the baseline in `$work` under a unique name. Keep `round18.exe` as the original pre-fix reference. Keep scratch prompts and journals in separate directories under `prompts/_work`. The scratch workspace is ignored by Git. If the scratch manifest is missing, copy the Agent workspace there without `target` or `prompts/_work`, redirect only the Core, Standard, URL and Web dependencies to sibling Cargo paths, and generate the scratch lockfile. Include `runvil-keys` among the Core dependencies; it embeds `providers.toml`. Keep `runvil-plugin-sdk` at the shared Git revision. Before the first scratch build of a session, sync all tracked files under `crates/` and `docs/` from Agent. Preserve the scratch root manifest and lockfile. Sync changed files on later builds.
 
 ### Run one round
 

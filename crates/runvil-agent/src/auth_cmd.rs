@@ -6,12 +6,12 @@ use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
 use std::process::ExitCode;
 
 use agent_auth::{
-    AuthError, ConsoleOptions, CredentialSource, CredentialStatus, CredentialStore, CustomDialect,
+    ConsoleOptions, CredentialSource, CredentialStatus, CredentialStore, CustomDialect,
     ProviderEntry, VALID_ROLES, VerifyOutcome, catalog, discover_models, find_provider,
     login_openrouter_pkce, read_secret_line, run_console, verify_credential,
 };
 use agent_host::{CustomProviderSpec, HostFailure, Redactor, RunRequest};
-use runvil::ErrorFact;
+use runvil::{Error, ErrorCode, ErrorFact};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -232,14 +232,14 @@ async fn run_ui(args: AuthUiArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
     };
     run_console(store, options)
         .await
-        .map_err(|err| (map_auth_error(&err), args.error_format))
+        .map_err(|err| (map_auth_error(err), args.error_format))
 }
 
 fn run_status(args: &AuthStatusArgs) -> Result<Option<String>, (Diagnostic, ErrorFormat)> {
     let store = CredentialStore::open_default();
     let providers = store
         .list_status()
-        .map_err(|err| (map_auth_error(&err), args.error_format))?;
+        .map_err(|err| (map_auth_error(err), args.error_format))?;
     if args.json {
         let payload = StatusReport {
             storage_kind: store.storage_kind(),
@@ -264,6 +264,7 @@ fn run_status(args: &AuthStatusArgs) -> Result<Option<String>, (Diagnostic, Erro
             CredentialSource::Vault => "vault",
             CredentialSource::Memory => "memory",
             CredentialSource::Unset => "unset",
+            CredentialSource::Custom => "custom",
         };
         let hint = row.hint.as_deref().unwrap_or("-");
         let _ = writeln!(
@@ -279,26 +280,25 @@ async fn run_set(args: AuthSetArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
     let store = CredentialStore::open_default();
     let (entry, _) = store
         .lookup_provider(&args.provider)
-        .map_err(|err| (map_auth_error(&err), args.error_format))?;
+        .map_err(|err| (map_auth_error(err), args.error_format))?;
     let from_stdin = args.stdin || !io::stdin().is_terminal();
     let prompt = format!(
         "Paste {} ({}) [input hidden]: ",
         entry.display_name, entry.key_env
     );
     let raw = read_secret_line(&prompt, from_stdin)
-        .map_err(|err| (map_auth_error(&err), args.error_format))?;
-
-    if let Some(ref custom_url) = args.url {
-        store
-            .set_base_url(&entry.id, Some(custom_url))
-            .map_err(|err| (map_auth_error(&err), args.error_format))?;
-    }
+        .map_err(|err| (map_auth_error(err), args.error_format))?;
 
     if args.verify {
-        let effective_url = store.effective_base_url(&entry).ok();
-        let outcome = verify_credential(&entry, &raw, effective_url.as_deref())
+        let url = match &args.url {
+            Some(url) => url.clone(),
+            None => store
+                .effective_base_url(&entry)
+                .map_err(|err| (map_auth_error(err), args.error_format))?,
+        };
+        let outcome = verify_credential(&entry, &raw, &url)
             .await
-            .map_err(|err| (map_auth_error(&err), args.error_format))?;
+            .map_err(|err| (map_auth_error(err), args.error_format))?;
         if !outcome.is_valid() {
             return Err((
                 Diagnostic::new(
@@ -316,9 +316,14 @@ async fn run_set(args: AuthSetArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
         }
     }
 
+    if let Some(custom_url) = args.url.as_deref() {
+        store
+            .set_base_url(&entry.id, Some(custom_url))
+            .map_err(|err| (map_auth_error(err), args.error_format))?;
+    }
     let backend = store
         .set(&entry.id, &raw)
-        .map_err(|err| (map_auth_error(&err), args.error_format))?;
+        .map_err(|err| (map_auth_error(err), args.error_format))?;
     eprintln!(
         "saved: {} ({}) stored in {}",
         entry.display_name,
@@ -332,10 +337,10 @@ fn run_remove(args: &AuthRemoveArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
     let store = CredentialStore::open_default();
     let (entry, is_custom) = store
         .lookup_provider(&args.provider)
-        .map_err(|err| (map_auth_error(&err), args.error_format))?;
+        .map_err(|err| (map_auth_error(err), args.error_format))?;
     let removed = store
         .remove(&entry.id)
-        .map_err(|err| (map_auth_error(&err), args.error_format))?;
+        .map_err(|err| (map_auth_error(err), args.error_format))?;
     if removed {
         if is_custom {
             eprintln!(
@@ -373,7 +378,7 @@ fn run_add_endpoint(args: &AuthAddEndpointArgs) -> Result<(), (Diagnostic, Error
         }
     };
     let secret = if args.stdin {
-        Some(read_secret_line("", true).map_err(|err| (map_auth_error(&err), args.error_format))?)
+        Some(read_secret_line("", true).map_err(|err| (map_auth_error(err), args.error_format))?)
     } else {
         None
     };
@@ -386,7 +391,7 @@ fn run_add_endpoint(args: &AuthAddEndpointArgs) -> Result<(), (Diagnostic, Error
             dialect,
             secret.as_deref(),
         )
-        .map_err(|err| (map_auth_error(&err), args.error_format))?;
+        .map_err(|err| (map_auth_error(err), args.error_format))?;
     eprintln!(
         "saved: custom endpoint `{}` -> {} (use `--model {}/<model>`)",
         entry.id, entry.base_url, entry.id
@@ -399,17 +404,18 @@ async fn run_test(args: AuthTestArgs) -> Result<Option<String>, (Diagnostic, Err
     let targets: Vec<ProviderEntry> = if let Some(query) = args.provider.as_deref() {
         let (entry, _) = store
             .lookup_provider(query)
-            .map_err(|err| (map_auth_error(&err), args.error_format))?;
+            .map_err(|err| (map_auth_error(err), args.error_format))?;
         vec![entry]
     } else {
         let statuses = store
             .list_status()
-            .map_err(|err| (map_auth_error(&err), args.error_format))?;
+            .map_err(|err| (map_auth_error(err), args.error_format))?;
         let mut all = Vec::with_capacity(statuses.len());
         for row in statuses {
-            if let Ok((entry, _)) = store.lookup_provider(&row.id) {
-                all.push(entry);
-            }
+            let (entry, _) = store
+                .lookup_provider(&row.id)
+                .map_err(|err| (map_auth_error(err), args.error_format))?;
+            all.push(entry);
         }
         all
     };
@@ -419,7 +425,7 @@ async fn run_test(args: AuthTestArgs) -> Result<Option<String>, (Diagnostic, Err
     for entry in &targets {
         let resolved = store
             .resolve_entry(entry)
-            .map_err(|err| (map_auth_error(&err), args.error_format))?;
+            .map_err(|err| (map_auth_error(err), args.error_format))?;
         let Some((secret, source)) = resolved else {
             if args.provider.is_some() {
                 return Err((
@@ -441,10 +447,12 @@ async fn run_test(args: AuthTestArgs) -> Result<Option<String>, (Diagnostic, Err
             }
             continue;
         };
-        let effective_url = store.effective_base_url(entry).ok();
-        let outcome = verify_credential(entry, &secret, effective_url.as_deref())
+        let effective_url = store
+            .effective_base_url(entry)
+            .map_err(|err| (map_auth_error(err), args.error_format))?;
+        let outcome = verify_credential(entry, &secret, &effective_url)
             .await
-            .map_err(|err| (map_auth_error(&err), args.error_format))?;
+            .map_err(|err| (map_auth_error(err), args.error_format))?;
         if !outcome.is_valid() {
             any_invalid = true;
         }
@@ -495,7 +503,7 @@ async fn run_test(args: AuthTestArgs) -> Result<Option<String>, (Diagnostic, Err
 
 async fn run_login(args: AuthLoginArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
     let entry =
-        find_provider(&args.provider).map_err(|err| (map_auth_error(&err), args.error_format))?;
+        find_provider(&args.provider).map_err(|err| (map_auth_error(err), args.error_format))?;
     if entry.id != "openrouter" {
         return Err((
             Diagnostic::new(
@@ -517,7 +525,7 @@ async fn run_login(args: AuthLoginArgs) -> Result<(), (Diagnostic, ErrorFormat)>
     let store = CredentialStore::open_default();
     let kind = login_openrouter_pkce(&store, !args.no_open, None, None)
         .await
-        .map_err(|err| (map_auth_error(&err), args.error_format))?;
+        .map_err(|err| (map_auth_error(err), args.error_format))?;
     eprintln!(
         "saved: OpenRouter (OPENROUTER_API_KEY) minted and stored in {}",
         kind.label()
@@ -534,42 +542,61 @@ fn verify_message(outcome: &VerifyOutcome) -> String {
     }
 }
 
-pub(crate) fn map_auth_error(error: &AuthError) -> Diagnostic {
-    let valid_ids: Vec<&str> = catalog().iter().map(|e| e.id.as_str()).collect();
-    match error {
-        AuthError::UnknownProvider(name) => Diagnostic::new(
-            ExitKind::UsageOrCheck,
-            "auth.unknown_provider",
-            error.to_string(),
-            "Unknown credential provider identifier.",
-            format!(
-                "Pass one of the supported providers ({}) instead of `{name}`.",
-                valid_ids.join(", ")
-            ),
+fn map_auth_error(error: Error) -> Diagnostic {
+    let reason = error.facts.get(&ErrorFact::Reason).and_then(Value::as_str);
+    match (error.code, reason) {
+        (ErrorCode::Canceled, _) => Diagnostic::new(
+            ExitKind::Canceled,
+            "auth.canceled",
+            error.message,
+            "Login canceled.",
+            "Run `runvil login` to start again.",
         ),
-        AuthError::InvalidSecret(_) | AuthError::InvalidUrl(_) => Diagnostic::new(
-            ExitKind::UsageOrCheck,
-            "auth.invalid_input",
-            error.to_string(),
-            "Invalid credential value or URL.",
-            "Paste a non-empty single-line API key without control characters.",
-        ),
-        AuthError::OAuth(_)
-        | AuthError::Keyring(_)
-        | AuthError::VaultDamaged(_)
-        | AuthError::VaultKeyDamaged(_) => Diagnostic::new(
-            ExitKind::Gateway,
-            "auth.store_error",
-            error.to_string(),
-            "Credential storage or OAuth exchange failed.",
-            "Run `runvil auth status` to inspect your credential store.",
-        ),
-        _ => Diagnostic::new(
+        (ErrorCode::Io, _) => Diagnostic::new(
             ExitKind::Runtime,
             "auth.io_error",
-            error.to_string(),
+            error.message,
             "Local credential I/O failed.",
-            "Check terminal/socket permissions and retry.",
+            "Check local storage, terminal and socket permissions.",
+        ),
+        (_, Some("unknown_provider")) => Diagnostic::new(
+            ExitKind::UsageOrCheck,
+            "auth.unknown_provider",
+            error.message,
+            "Unknown credential provider identifier.",
+            format!(
+                "Pass one of the supported providers ({}).",
+                catalog()
+                    .iter()
+                    .map(|e| e.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ),
+        (
+            ErrorCode::InvalidValue,
+            Some(
+                "invalid_secret"
+                | "invalid_url"
+                | "invalid_role"
+                | "invalid_endpoint_id"
+                | "invalid_config"
+                | "empty_secret"
+                | "config_too_large",
+            ),
+        ) => Diagnostic::new(
+            ExitKind::UsageOrCheck,
+            "auth.invalid_input",
+            error.message,
+            "Invalid credential or provider setting.",
+            "Correct the reported setting and retry.",
+        ),
+        _ => Diagnostic::new(
+            ExitKind::Gateway,
+            "auth.store_error",
+            error.message,
+            "Credential storage or OAuth exchange failed.",
+            "Run `runvil auth status` to inspect your credential store.",
         ),
     }
 }
@@ -594,7 +621,7 @@ async fn run_models_list(
     let store = CredentialStore::open_default();
     let providers = discover_models(&store, provider_filter)
         .await
-        .map_err(|err| (map_auth_error(&err), error_format))?;
+        .map_err(|err| (map_auth_error(err), error_format))?;
     if as_json {
         let text = serde_json::to_string_pretty(&providers).unwrap_or_else(|_| String::from("[]"));
         return Ok(Some(format!("{text}\n")));
@@ -637,20 +664,20 @@ fn run_models_role(args: &ModelsRoleArgs) -> Result<Option<String>, (Diagnostic,
         if args.clear {
             store
                 .set_role(role, None)
-                .map_err(|err| (map_auth_error(&err), args.error_format))?;
+                .map_err(|err| (map_auth_error(err), args.error_format))?;
             eprintln!("cleared: role `{role}` now inherits `default`");
             return Ok(None);
         }
         if let Some(ref model_slug) = args.model {
             store
                 .set_role(role, Some(model_slug))
-                .map_err(|err| (map_auth_error(&err), args.error_format))?;
+                .map_err(|err| (map_auth_error(err), args.error_format))?;
             eprintln!("saved: role `{role}` -> `{model_slug}`");
             return Ok(None);
         }
         let roles = store
             .roles()
-            .map_err(|err| (map_auth_error(&err), args.error_format))?;
+            .map_err(|err| (map_auth_error(err), args.error_format))?;
         let val = roles.get(&role.to_ascii_lowercase()).cloned();
         if args.json {
             let payload = serde_json::json!({ "role": role, "model": val });
@@ -664,7 +691,7 @@ fn run_models_role(args: &ModelsRoleArgs) -> Result<Option<String>, (Diagnostic,
 
     let roles = store
         .roles()
-        .map_err(|err| (map_auth_error(&err), args.error_format))?;
+        .map_err(|err| (map_auth_error(err), args.error_format))?;
     if args.json {
         let text = serde_json::to_string_pretty(&roles).unwrap_or_else(|_| String::from("{}"));
         return Ok(Some(format!("{text}\n")));
@@ -685,4 +712,16 @@ fn run_models_role(args: &ModelsRoleArgs) -> Result<Option<String>, (Diagnostic,
         let _ = writeln!(out, "{role:<12} {target}");
     }
     Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, ExitKind, map_auth_error};
+
+    #[test]
+    fn canceled_login_reports_cancellation() {
+        let diagnostic = map_auth_error(Error::canceled());
+        assert_eq!(diagnostic.code(), "auth.canceled");
+        assert_eq!(diagnostic.exit_kind(), ExitKind::Canceled);
+    }
 }

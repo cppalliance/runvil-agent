@@ -12,6 +12,41 @@ use tempfile::TempDir;
 use crate::common::{MockBraveServer, MockHttpServer, bin, http_ok_response, read_http_request};
 
 #[test]
+fn shared_store_errors_preserve_cli_diagnostics_and_redaction() {
+    let temp = TempDir::new().unwrap();
+    let creds = temp.path();
+    let diagnose = |args: &[&str], exit: i32, code: &str| {
+        let output = bin()
+            .args(args)
+            .args(["--error-format", "json"])
+            .env("RUNVIL_CREDENTIALS_DIR", creds)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(exit), "{stderr}");
+        let diag: Value = serde_json::from_str(&stderr).unwrap();
+        assert_eq!(diag["code"], code);
+        assert!(!stderr.contains("private-marker"));
+    };
+
+    diagnose(
+        &["auth", "remove", "private-marker"],
+        2,
+        "auth.unknown_provider",
+    );
+    diagnose(
+        &["models", "role", "other", "openai/test"],
+        2,
+        "auth.invalid_input",
+    );
+    let vault = creds.join("credentials.vault.toml");
+    let damaged = "[[key]]\nsealed = \"private-marker\n";
+    fs::write(&vault, damaged).unwrap();
+    diagnose(&["auth", "status"], 3, "auth.store_error");
+    assert_eq!(fs::read_to_string(vault).unwrap(), damaged);
+}
+
+#[test]
 fn auth_set_status_test_and_remove_round_trip_with_masked_hints() {
     let temp = TempDir::new().unwrap();
     let creds_dir = temp.path().join("creds");
@@ -32,11 +67,13 @@ fn auth_set_status_test_and_remove_round_trip_with_masked_hints() {
     });
     let gemini_base = format!("http://{}/v1beta", mock_gemini.addr());
 
-    // 1. `runvil auth set google --stdin --verify`
+    // Test the explicit destination, even if the process has a different default.
     let mut child = bin()
         .args(["auth", "set", "google", "--stdin", "--verify"])
+        .arg("--url")
+        .arg(&gemini_base)
         .env("RUNVIL_CREDENTIALS_DIR", &creds_dir)
-        .env("GEMINI_BASE_URL", &gemini_base)
+        .env("GEMINI_BASE_URL", "http://127.0.0.1:1/unused")
         .env_remove("GEMINI_API_KEY")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -80,11 +117,12 @@ fn auth_set_status_test_and_remove_round_trip_with_masked_hints() {
     assert_eq!(gemini_row["source"], json!("vault"));
     assert_eq!(gemini_row["hint"], json!("AIz…7777"));
 
-    // 3. `runvil auth test gemini --json`
+    // A failed replacement must leave both the original key and URL usable.
+    reject_gemini_update(&creds_dir);
     let test_out = bin()
         .args(["auth", "test", "gemini", "--json"])
         .env("RUNVIL_CREDENTIALS_DIR", &creds_dir)
-        .env("GEMINI_BASE_URL", &gemini_base)
+        .env_remove("GEMINI_BASE_URL")
         .env_remove("GEMINI_API_KEY")
         .output()
         .unwrap();
@@ -102,6 +140,38 @@ fn auth_set_status_test_and_remove_round_trip_with_masked_hints() {
     assert_eq!(rm_out.status.code(), Some(0));
 
     mock_gemini.stop();
+}
+
+fn reject_gemini_update(creds: &std::path::Path) {
+    let rejected = MockHttpServer::start(|mut stream| {
+        if read_http_request(&mut stream).is_some() {
+            stream
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        }
+    });
+    let mut update = bin()
+        .args(["auth", "set", "gemini", "--stdin", "--verify", "--url"])
+        .arg(format!("http://{}/v1beta", rejected.addr()))
+        .env("RUNVIL_CREDENTIALS_DIR", creds)
+        .env_remove("GEMINI_BASE_URL")
+        .env_remove("GEMINI_API_KEY")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    update
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"rejected-test-key\n")
+        .unwrap();
+    let result = update.wait_with_output().unwrap();
+    assert_eq!(result.status.code(), Some(3));
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("rejected-test-key"));
+    rejected.stop();
 }
 
 #[test]

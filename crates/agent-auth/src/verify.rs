@@ -9,12 +9,10 @@ use reqwest::Client;
 use runvil_client::{
     Dialect, DirectClient, ErrorCode, GatewayClient, GatewayEndpoint, ModelInfo, SecretString,
 };
+use runvil_keys::{ProbeKind, ProviderEntry, ProviderKind, validate_http_base, validate_secret};
 use serde::Serialize;
-use url::Url;
 
-use crate::catalog::{ProbeKind, ProviderEntry, ProviderKind};
-use crate::error::AuthError;
-use crate::store::{CredentialStore, non_empty_env, validate_secret};
+use crate::{CredentialStore, Error};
 
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_MODELS_BYTES: NonZeroU64 = {
@@ -90,34 +88,27 @@ pub struct ProviderModels {
     pub error: Option<String>,
 }
 
-/// Probes `entry` using [`DirectClient::fetch_models`],
+/// Probes `entry` at the caller's resolved URL using [`DirectClient::fetch_models`],
 /// [`GatewayClient::fetch_models`], OpenRouter `/auth/key`, or Brave Search.
 ///
 /// # Errors
-/// Returns [`AuthError`] if `raw_secret` is invalid or the base URL is malformed.
+/// Returns an error for an invalid key, URL or client configuration.
 pub async fn verify_credential(
     entry: &ProviderEntry,
     raw_secret: &str,
-    base_url_override: Option<&str>,
-) -> Result<VerifyOutcome, AuthError> {
+    base_url: &str,
+) -> Result<VerifyOutcome, Error> {
     let secret = validate_secret(raw_secret)?;
-    let env_url = non_empty_env(&entry.url_env);
-    let raw_base = base_url_override
-        .filter(|val| !val.trim().is_empty())
-        .or(env_url.as_deref())
-        .unwrap_or(&entry.base_url);
-    let base = validate_http_base(raw_base)?;
+    let base = validate_http_base(base_url)?;
 
     match entry.probe {
         ProbeKind::OpenrouterKey | ProbeKind::BraveSearch => {
             probe_special_http(entry, &base, secret).await
         }
         ProbeKind::GatewayModels => {
-            let endpoint =
-                GatewayEndpoint::new(&base).map_err(|e| AuthError::InvalidUrl(e.message))?;
-            let sec = SecretString::new(secret).map_err(|e| AuthError::InvalidSecret(e.message))?;
-            let client = GatewayClient::new(endpoint, sec)
-                .with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES);
+            let client =
+                GatewayClient::new(GatewayEndpoint::new(&base)?, SecretString::new(secret)?)
+                    .with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES);
             Ok(outcome_from_models_result(
                 &entry.display_name,
                 client.fetch_models().await,
@@ -125,10 +116,14 @@ pub async fn verify_credential(
         }
         ProbeKind::OpenaiModels | ProbeKind::AnthropicModels | ProbeKind::GeminiModels => {
             let dialect = probe_dialect(entry.probe);
-            let sec = SecretString::new(secret).map_err(|e| AuthError::InvalidSecret(e.message))?;
-            let client = DirectClient::with_endpoint(&entry.id, dialect, &base, "probe", sec)
-                .map_err(|e| AuthError::InvalidUrl(e.message))?
-                .with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES);
+            let client = DirectClient::with_endpoint(
+                &entry.id,
+                dialect,
+                &base,
+                "probe",
+                SecretString::new(secret)?,
+            )?
+            .with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES);
             Ok(outcome_from_models_result(
                 &entry.display_name,
                 client.fetch_models().await,
@@ -141,12 +136,12 @@ pub async fn verify_credential(
 /// (filtered optionally to `provider_filter`).
 ///
 /// # Errors
-/// Returns [`AuthError`] if `provider_filter` names an unknown provider or
+/// Returns an error if `provider_filter` names an unknown provider or
 /// reading the store fails.
 pub async fn discover_models(
     store: &CredentialStore,
     provider_filter: Option<&str>,
-) -> Result<Vec<ProviderModels>, AuthError> {
+) -> Result<Vec<ProviderModels>, Error> {
     let targets: Vec<ProviderEntry> = if let Some(filter) = provider_filter {
         let (entry, _) = store.lookup_provider(filter)?;
         vec![entry]
@@ -154,9 +149,8 @@ pub async fn discover_models(
         let statuses = store.list_status()?;
         let mut list = Vec::new();
         for status in statuses {
-            if let Ok((entry, _)) = store.lookup_provider(&status.id)
-                && matches!(entry.kind, ProviderKind::Model | ProviderKind::Gateway)
-            {
+            let (entry, _) = store.lookup_provider(&status.id)?;
+            if matches!(entry.kind, ProviderKind::Model | ProviderKind::Gateway) {
                 list.push(entry);
             }
         }
@@ -165,7 +159,10 @@ pub async fn discover_models(
 
     let mut tasks = tokio::task::JoinSet::new();
     for entry in targets {
-        let resolved_secret = store.resolve_entry(&entry)?.map(|(s, _)| s);
+        let resolved_secret = store
+            .resolve_entry(&entry)?
+            .map(|(value, _)| SecretString::new(value))
+            .transpose()?;
         let base_url = store.effective_base_url(&entry)?;
         let allow_keyless_gw = entry.kind == ProviderKind::Gateway
             && resolved_secret.is_none()
@@ -186,9 +183,11 @@ pub async fn discover_models(
 
     let mut out = Vec::new();
     while let Some(joined) = tasks.join_next().await {
-        if let Ok(report) = joined {
-            out.push(report);
-        }
+        out.push(
+            joined.map_err(|_| {
+                Error::from_text(ErrorCode::Internal, "model discovery task failed")
+            })?,
+        );
     }
     out.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
     Ok(out)
@@ -197,12 +196,12 @@ pub async fn discover_models(
 async fn fetch_provider_models(
     entry: ProviderEntry,
     base_url: String,
-    secret_opt: Option<String>,
+    secret_opt: Option<SecretString>,
 ) -> ProviderModels {
     let result = match entry.kind {
         ProviderKind::Gateway => match GatewayEndpoint::new(&base_url) {
             Ok(ep) => {
-                let client = match secret_opt.and_then(|s| SecretString::new(s).ok()) {
+                let client = match secret_opt {
                     Some(sec) => GatewayClient::new(ep, sec),
                     None => GatewayClient::keyless(ep),
                 }
@@ -213,7 +212,7 @@ async fn fetch_provider_models(
         },
         ProviderKind::Model => {
             let dialect = probe_dialect(entry.probe);
-            match secret_opt.and_then(|s| SecretString::new(s).ok()) {
+            match secret_opt {
                 Some(sec) => {
                     match DirectClient::with_endpoint(&entry.id, dialect, &base_url, "probe", sec) {
                         Ok(client) => {
@@ -301,7 +300,7 @@ const fn probe_dialect(probe: ProbeKind) -> Dialect {
 
 fn outcome_from_models_result(
     display_name: &str,
-    res: Result<Vec<ModelInfo>, runvil_client::Error>,
+    res: Result<Vec<ModelInfo>, Error>,
 ) -> VerifyOutcome {
     match res {
         Ok(list) => VerifyOutcome::Valid {
@@ -339,12 +338,17 @@ async fn probe_special_http(
     entry: &ProviderEntry,
     base: &str,
     secret: &str,
-) -> Result<VerifyOutcome, AuthError> {
+) -> Result<VerifyOutcome, Error> {
     let client = Client::builder()
         .timeout(VERIFY_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|err| AuthError::InvalidUrl(err.to_string()))?;
+        .map_err(|_| {
+            Error::from_text(
+                ErrorCode::Transport,
+                "could not create the credential verification client",
+            )
+        })?;
 
     let req = if entry.probe == ProbeKind::OpenrouterKey {
         client.get(format!("{base}/auth/key")).bearer_auth(secret)
@@ -358,7 +362,7 @@ async fn probe_special_http(
     let response = match req.send().await {
         Ok(resp) => resp,
         Err(err) => {
-            let scrubbed = err.to_string().replace(secret, "[REDACTED]");
+            let scrubbed = err.without_url().to_string().replace(secret, "[REDACTED]");
             return Ok(VerifyOutcome::Unreachable {
                 message: format!("could not reach {}: {scrubbed}", entry.display_name),
             });
@@ -386,20 +390,4 @@ async fn probe_special_http(
             ),
         }),
     }
-}
-
-pub(crate) fn validate_http_base(raw: &str) -> Result<String, AuthError> {
-    let parsed = Url::parse(raw.trim()).map_err(|err| AuthError::InvalidUrl(err.to_string()))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(AuthError::InvalidUrl(format!(
-            "unsupported URL scheme `{}` (expected http or https)",
-            parsed.scheme()
-        )));
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(AuthError::InvalidUrl(String::from(
-            "endpoint URL must not contain embedded user credentials",
-        )));
-    }
-    Ok(parsed.as_str().trim_end_matches('/').to_owned())
 }

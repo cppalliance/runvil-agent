@@ -40,6 +40,7 @@ For JSON objects, use `--input` or `--input-file data.json`.
 - Start with `runvil doc engine/language`. Combine topics with `runvil doc engine/models engine/messages`.
 - Use `engine/tasks` for `tasks.fanout`, `urls` for `urls.parse`, and `std/read` for a single tool.
 - `runvil doc cli` covers setup and debugging. Use `runvil <command> --help` for flags.
+- `runvil auth set <PROVIDER> --verify` checks the key before saving. Supply `--url <URL>` to test a specific endpoint. Canceling an OpenRouter login with Ctrl+C exits with code `4`.
 
 ## Debug a recorded run
 
