@@ -410,6 +410,55 @@ fn add_test_endpoint(creds_dir: &std::path::Path, id: &str, url: &str, key: &str
 }
 
 #[test]
+fn models_reports_invalid_credentials_without_losing_other_providers() {
+    let dir = TempDir::new().unwrap();
+    let server = MockHttpServer::start(|mut stream| {
+        if let Some((headers, _)) = read_http_request(&mut stream) {
+            assert!(headers.starts_with("GET /v1/models "));
+            let body = r#"{"data":[{"id":"available"}]}"#;
+            stream
+                .write_all(&http_ok_response("application/json", body))
+                .unwrap();
+        }
+    });
+    let url = format!("http://{}/v1", server.addr());
+    let mut cmd = bin();
+    for entry in agent_auth::catalog() {
+        cmd.env_remove(&entry.key_env).env_remove(&entry.url_env);
+    }
+    let output = cmd
+        .args(["models", "--json"])
+        .env("RUNVIL_CREDENTIALS_DIR", dir.path())
+        .env("OPENAI_BASE_URL", &url)
+        .env("OPENAI_API_KEY", "test-only")
+        .env("RUNVIL_GATEWAY_URL", &url)
+        .env("RUNVIL_GATEWAY_API_KEY", "invalid\nprivate-marker")
+        .output()
+        .unwrap();
+    server.stop();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains("private-marker"));
+    let rows: Vec<Value> = serde_json::from_str(&text).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["provider_id"], "gateway");
+    assert_eq!(rows[0]["models"], json!([]));
+    assert!(
+        rows[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("control characters")
+    );
+    assert_eq!(rows[1]["provider_id"], "openai");
+    assert_eq!(rows[1]["models"][0]["slug"], "openai/available");
+    assert!(rows[1]["error"].is_null());
+}
+
+#[test]
 fn doc_cli_renders_as_builtin_pack() {
     let doc_out = bin()
         .args(["doc", "cli", "--no-user-plugins", "--no-system-plugins"])

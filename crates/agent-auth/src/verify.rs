@@ -84,8 +84,19 @@ pub struct ProviderModels {
     pub display_name: String,
     /// Discovered models sorted by `slug`.
     pub models: Vec<DiscoveredModel>,
-    /// Sanitized error when the endpoint was unreachable or rejected the key.
+    /// Sanitized error from preparing or querying this provider.
     pub error: Option<String>,
+}
+
+impl ProviderModels {
+    fn failed(entry: ProviderEntry, message: String) -> Self {
+        Self {
+            provider_id: entry.id,
+            display_name: entry.display_name,
+            models: Vec::new(),
+            error: Some(message),
+        }
+    }
 }
 
 /// Probes `entry` at the caller's resolved URL using [`DirectClient::fetch_models`],
@@ -136,8 +147,8 @@ pub async fn verify_credential(
 /// (filtered optionally to `provider_filter`).
 ///
 /// # Errors
-/// Returns an error if `provider_filter` names an unknown provider or
-/// reading the store fails.
+/// Returns an error for an unknown explicit filter, a failed status listing
+/// or a failed discovery task. Individual provider errors stay in the results.
 pub async fn discover_models(
     store: &CredentialStore,
     provider_filter: Option<&str>,
@@ -149,7 +160,10 @@ pub async fn discover_models(
         let statuses = store.list_status()?;
         let mut list = Vec::new();
         for status in statuses {
-            let (entry, _) = store.lookup_provider(&status.id)?;
+            // Custom endpoints can disappear between listing and lookup.
+            let Ok((entry, _)) = store.lookup_provider(&status.id) else {
+                continue;
+            };
             if matches!(entry.kind, ProviderKind::Model | ProviderKind::Gateway) {
                 list.push(entry);
             }
@@ -157,31 +171,29 @@ pub async fn discover_models(
         list
     };
 
+    let mut out = Vec::new();
     let mut tasks = tokio::task::JoinSet::new();
     for entry in targets {
-        let resolved_secret = store
-            .resolve_entry(&entry)?
-            .map(|(value, _)| SecretString::new(value))
-            .transpose()?;
-        let base_url = store.effective_base_url(&entry)?;
+        let (base_url, resolved_secret) = match discovery_inputs(store, &entry) {
+            Ok(inputs) => inputs,
+            Err(err) => {
+                out.push(ProviderModels::failed(entry, err.prose));
+                continue;
+            }
+        };
         let allow_keyless_gw = entry.kind == ProviderKind::Gateway
             && resolved_secret.is_none()
             && GatewayEndpoint::new(&base_url).is_ok_and(|ep| ep.is_loopback());
         if resolved_secret.is_none() && !allow_keyless_gw {
             if provider_filter.is_some() {
-                return Ok(vec![ProviderModels {
-                    provider_id: entry.id,
-                    display_name: entry.display_name,
-                    models: Vec::new(),
-                    error: Some(format!("`{}` is not configured yet", entry.key_env)),
-                }]);
+                let message = format!("`{}` is not configured yet", entry.key_env);
+                out.push(ProviderModels::failed(entry, message));
             }
             continue;
         }
-        tasks.spawn(async move { fetch_provider_models(entry, base_url, resolved_secret).await });
+        tasks.spawn(fetch_provider_models(entry, base_url, resolved_secret));
     }
 
-    let mut out = Vec::new();
     while let Some(joined) = tasks.join_next().await {
         out.push(
             joined.map_err(|_| {
@@ -191,6 +203,17 @@ pub async fn discover_models(
     }
     out.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
     Ok(out)
+}
+
+fn discovery_inputs(
+    store: &CredentialStore,
+    entry: &ProviderEntry,
+) -> Result<(String, Option<SecretString>), Error> {
+    let secret = match store.resolve_entry(entry)? {
+        Some((value, _)) => Some(SecretString::new(validate_secret(&value)?)?),
+        None => None,
+    };
+    Ok((store.effective_base_url(entry)?, secret))
 }
 
 async fn fetch_provider_models(
@@ -224,14 +247,7 @@ async fn fetch_provider_models(
                         Err(err) => Err(err),
                     }
                 }
-                None => {
-                    return ProviderModels {
-                        provider_id: entry.id,
-                        display_name: entry.display_name,
-                        models: Vec::new(),
-                        error: Some(String::from("missing API key")),
-                    };
-                }
+                None => return ProviderModels::failed(entry, String::from("missing API key")),
             }
         }
         ProviderKind::Search => {
@@ -258,12 +274,7 @@ async fn fetch_provider_models(
                 error: None,
             }
         }
-        Err(err) => ProviderModels {
-            provider_id: entry.id,
-            display_name: entry.display_name,
-            models: Vec::new(),
-            error: Some(err.message),
-        },
+        Err(err) => ProviderModels::failed(entry, err.message),
     }
 }
 
