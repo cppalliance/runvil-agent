@@ -131,7 +131,7 @@ pub(super) fn restores(set: &PluginSet, slot: usize) -> bool {
     let expected = [
         ("create", true),
         ("add", true),
-        ("query", false),
+        ("query", true),
         ("remove", true),
         ("clear", true),
     ];

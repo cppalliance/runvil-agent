@@ -31,7 +31,7 @@ fn rag_help_lists_the_installed_schemas_without_inference() {
     for tool in ["create", "add", "query", "remove", "clear"] {
         let help = invoke(dir, &["doc", &format!("rag/{tool}")]);
         assert!(help.contains("Input schema"));
-        assert_eq!(help.contains("observe-replay"), tool != "query");
+        assert!(help.contains("observe-replay"));
     }
     assert!(!dir.join("empty").exists());
 }
