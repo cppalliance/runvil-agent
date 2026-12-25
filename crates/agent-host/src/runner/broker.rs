@@ -11,15 +11,21 @@ use std::time::Duration;
 use harness_client::{DEFAULT_BRAVE_BASE_URL, RateLimit, WebSearchResource};
 use runvil::harness::{InferenceBroker, OfflineBroker};
 use runvil::model::{ModelId, ModelRole};
-use runvil::{Error, ErrorCode, ErrorFact};
-use runvil_client::{Broker, BrokerConfig, BrokerPool, Endpoint, SecretString, with_fact};
+use runvil::{BoxFuture, Error, ErrorCode, ErrorFact};
+use runvil_client::{
+    Broker, BrokerConfig, BrokerPool, Endpoint, EventSink, InferenceRequest, InferenceResponse,
+    ModelCatalog, ModelSelection, SecretString, with_fact,
+};
 use runvil_journal::JournalError;
 
 use super::live::CredentialPolicy;
-use super::metadata::{EndpointId, Routes, Target, conflict};
+use super::metadata::{
+    EndpointId, Routes, Target, TraceRoute, build_inference_failure, conflict, private_base_path,
+};
 use super::plugin_sets::{HostScopeId, PluginSets};
-use crate::progress::RunCancel;
+use crate::progress::{RunCancel, RunProgress};
 use crate::redact::Redactor;
+use crate::trace::TraceRecorder;
 
 /// Process-wide shared runtime state hoisted across concurrent
 /// [`crate::execute_shared`] prompt runs:
@@ -175,6 +181,119 @@ pub(super) struct BrokerResolution {
     pub(super) broker: Arc<dyn InferenceBroker>,
     pub(super) routes: Routes,
     pub(super) web_search: Option<WebSearchResource>,
+    pub(super) private_paths: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct RouteObservers {
+    pub(super) trace: Option<Arc<TraceRecorder>>,
+    pub(super) progress: Option<RunProgress>,
+    pub(super) private_paths: Arc<Mutex<Vec<String>>>,
+}
+
+impl RouteObservers {
+    pub(super) fn is_empty(&self) -> bool {
+        self.trace.is_none() && self.progress.is_none()
+    }
+
+    pub(super) fn record_private_path(&self, path: String) {
+        if path.len() <= 1 {
+            return;
+        }
+        {
+            let mut guard = self
+                .private_paths
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !guard.contains(&path) {
+                guard.push(path.clone());
+            }
+        }
+        if let Some(trace) = &self.trace {
+            trace.record_private_path(path.clone());
+        }
+        if let Some(progress) = &self.progress {
+            progress.record_private_path(path);
+        }
+    }
+}
+
+struct TracingBroker {
+    inner: Arc<dyn InferenceBroker>,
+    routes: Arc<Routes>,
+    observers: RouteObservers,
+}
+
+impl InferenceBroker for TracingBroker {
+    fn models(&self) -> BoxFuture<'static, Result<ModelCatalog, Error>> {
+        let inner = Arc::clone(&self.inner);
+        let routes = Arc::clone(&self.routes);
+        let observers = self.observers.clone();
+        Box::pin(async move {
+            let result = inner.models().await;
+            if let Err(err) = &result {
+                let route = TraceRoute {
+                    origin: routes.trace_origin(),
+                    ..TraceRoute::default()
+                };
+                if let Some(trace) = &observers.trace {
+                    trace.emit_model_error("catalog", &route, err);
+                }
+                if let Some(progress) = &observers.progress {
+                    progress
+                        .record_inference_failure(build_inference_failure("catalog", route, err));
+                }
+            }
+            result
+        })
+    }
+
+    fn supports_streaming(&self) -> bool {
+        self.inner.supports_streaming()
+    }
+
+    fn model_selection(&self) -> ModelSelection {
+        self.inner.model_selection()
+    }
+
+    fn infer(
+        &self,
+        request: InferenceRequest,
+        on_event: Option<EventSink>,
+    ) -> BoxFuture<'static, Result<InferenceResponse, Error>> {
+        let model_id = request.model().clone();
+        let inner = Arc::clone(&self.inner);
+        let routes = Arc::clone(&self.routes);
+        let observers = self.observers.clone();
+        Box::pin(async move {
+            let result = inner.infer(request, on_event).await;
+            if let Err(err) = &result {
+                let route = routes.trace_target(&model_id).unwrap_or_default();
+                if let Some(trace) = &observers.trace {
+                    trace.emit_model_error("infer", &route, err);
+                }
+                if let Some(progress) = &observers.progress {
+                    progress.record_inference_failure(build_inference_failure("infer", route, err));
+                }
+            }
+            result
+        })
+    }
+}
+
+pub(super) fn trace_broker(
+    inner: Arc<dyn InferenceBroker>,
+    routes: Routes,
+    observers: RouteObservers,
+) -> Arc<dyn InferenceBroker> {
+    if observers.is_empty() || matches!(routes, Routes::Offline) {
+        return inner;
+    }
+    Arc::new(TracingBroker {
+        inner,
+        routes: Arc::new(routes),
+        observers,
+    })
 }
 
 pub(super) fn resolve_broker(
@@ -192,6 +311,7 @@ pub(super) fn resolve_broker(
             broker: Arc::new(OfflineBroker),
             routes: Routes::Offline,
             web_search: None,
+            private_paths: Vec::new(),
         });
     }
 
@@ -200,9 +320,13 @@ pub(super) fn resolve_broker(
     let current = default.as_deref().and_then(Option::as_ref);
     let broker = runtime.pool.prepare(config, current)?;
     let mut targets = Vec::new();
+    let mut private_paths = Vec::new();
     for (slug, id, endpoint) in broker.routes() {
         if let Some(key) = endpoint.key() {
             redactor.add_secret(key.expose_secret());
+        }
+        if let Some(path) = private_base_path(endpoint.base_url().url()) {
+            private_paths.push(path);
         }
         targets.push(Target::new(slug, id, endpoint)?);
     }
@@ -225,6 +349,7 @@ pub(super) fn resolve_broker(
         broker,
         routes: Routes::Direct { targets, brave },
         web_search,
+        private_paths,
     })
 }
 
@@ -367,6 +492,7 @@ pub(super) fn pinned_direct(
     options: &ModelOptions,
     redactor: &mut Redactor,
     runtime: &SharedRuntime,
+    observers: Option<&RouteObservers>,
 ) -> Result<Arc<dyn InferenceBroker>, Error> {
     let slug = target.slug()?;
     // The first authorized live operation froze all endpoints, including
@@ -375,6 +501,11 @@ pub(super) fn pinned_direct(
     let (endpoint, id) = inspect_route(options, &config, &slug)?;
     if let Some(key) = endpoint.key() {
         redactor.add_secret(key.expose_secret());
+    }
+    if let Some(obs) = observers
+        && let Some(path) = private_base_path(endpoint.base_url().url())
+    {
+        obs.record_private_path(path);
     }
     if Target::new(&slug, &id, &endpoint)? != *target {
         return Err(conflict(
@@ -583,7 +714,7 @@ mod tests {
         };
         let selected = fresh.broker.model_selection().selected_model.unwrap();
         let target = targets.iter().find(|t| t.matches(&selected)).unwrap();
-        let pinned = pinned_direct(target, &options, &mut redactor, &runtime).unwrap();
+        let pinned = pinned_direct(target, &options, &mut redactor, &runtime, None).unwrap();
         assert_eq!(pinned.models().await.unwrap().models().len(), 1);
         for (broker, slug) in [
             (fresh.broker, "OPENAI/team/model"),
@@ -683,7 +814,7 @@ mod tests {
         for deployment in ["", "../a", "a/b", "b"] {
             saved["deployment"] = deployment.into();
             let changed = serde_json::from_value(saved.clone()).unwrap();
-            let error = pinned_direct(&changed, &options, &mut Redactor::default(), &runtime)
+            let error = pinned_direct(&changed, &options, &mut Redactor::default(), &runtime, None)
                 .err()
                 .unwrap();
             assert_eq!(error.facts[&ErrorFact::Reason], "replay_route");

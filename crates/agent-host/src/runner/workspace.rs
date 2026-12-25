@@ -288,6 +288,39 @@ impl SharedRuntime {
             .unwrap_or_default()
     }
 
+    /// Role bindings captured at startup, scrubbed against startup and environment secrets.
+    #[must_use]
+    pub fn sanitized_role_defaults(&self) -> BTreeMap<String, Option<String>> {
+        let mut redactor = Redactor::from_env(None);
+        if let Some(tok) = broker::non_empty_env("HF_TOKEN") {
+            redactor.add_secret(tok);
+        }
+        if let Some(app) = self.application.as_ref() {
+            for endpoint in &app.model.endpoints {
+                if let Some(key) = endpoint.key() {
+                    redactor.add_secret(key.expose_secret());
+                }
+            }
+            if let Some(brave) = app.model.brave_key.as_deref() {
+                redactor.add_secret(brave);
+            }
+            if let Some((_, Some(token))) = &app.model.hub {
+                redactor.add_secret(token.expose_secret());
+            }
+            app.defaults()
+                .into_iter()
+                .map(|(role, slug)| {
+                    (
+                        role,
+                        super::metadata::sanitize_selector_with(&slug, &redactor),
+                    )
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
+        }
+    }
+
     /// Read one directory and bind its immutable prompt, Plugin and policy view.
     /// Reopen to see edits. Existing handles and admitted jobs retain their snapshot.
     /// # Errors

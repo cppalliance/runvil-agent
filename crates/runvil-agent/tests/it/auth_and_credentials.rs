@@ -703,6 +703,200 @@ fn multi_provider_roles_and_models_available_run_in_one_prompt() {
     fast_srv.stop();
 }
 
+#[test]
+fn trace_logs_route_and_model_connection_failures_without_leaking_paths() {
+    let temp = TempDir::new().unwrap();
+    let creds = temp.path().join("creds");
+    let prompt = temp.path().join("ask.md");
+    fs::write(
+        &prompt,
+        "---\nname: a\ndescription: Ask\nrunvil: 0\n---\n\n## Ask\n\n```lua\nreturn models.infer(models.get('fast'), 'hi')\n```\n",
+    )
+    .unwrap();
+    let echo_srv = MockHttpServer::start(|mut stream| {
+        let _ = read_http_request(&mut stream);
+        let body = b"{\"error\":{\"url\":\"https://example.invalid/v1/tenant(prod)/VERY_PRIVATE\",\"auth\":\"https://user:abc'CANARY@example.invalid/VERY_PRIVATE\",\"code\":\"keep_error_tag\",\"message\":\"depcanary-8000.proxy.runpod.net/v1 /PRIVATE_ROOT/v1/chat/completions http://user:CANARY@localhost/VERY_PRIVATE :PW_CANARY@test.invalid user:CANARY,pass@test.invalid/p user:CANARY@[::1]:443/p\",\"extra\":\"user:CANARY'pass@test.invalid/p\"}}";
+        let head = format!(
+            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(body);
+    });
+    let origin = format!("http://{}", echo_srv.addr());
+    let trace = temp.path().join("trace.jsonl");
+    let secret = "AIzaSyTraceLoggingSecret99";
+
+    let out = run_traced(
+        &creds,
+        &prompt,
+        &trace,
+        &[
+            "--error-format=json",
+            "--model=openai/api.example.com/PRIVATE_ROOT/v1",
+            "--role=fast=gemini/flash",
+            "--role=strong=openai-responses/gpt-5",
+            "--role=small=runpod/depcanary/team/model",
+            "--role=creative=openai/depcanary.api.runpod.ai:443",
+        ],
+        &[
+            ("OPENAI_API_KEY", "sk-openai-canary"),
+            (
+                "OPENAI_BASE_URL",
+                "https://depcanary-8000.proxy.runpod.net/v1",
+            ),
+            ("GEMINI_API_KEY", secret),
+            ("GEMINI_BASE_URL", &format!("{origin}/PRIVATE_ROOT/v1beta")),
+            ("RUNPOD_API_KEY", "rp_secret_canary"),
+        ],
+    );
+    echo_srv.stop();
+    assert_eq!(out.status.code(), Some(1));
+
+    let diag_stderr = String::from_utf8_lossy(&out.stderr);
+    let (trace_text, entries) = read_trace_entries(&trace);
+    for forbidden in [
+        secret,
+        "sk-openai-canary",
+        "PRIVATE_ROOT",
+        "CANARY",
+        "PW_CANARY",
+        "depcanary",
+        "VERY_PRIVATE",
+    ] {
+        assert!(!trace_text.contains(forbidden), "{trace_text}");
+        assert!(!diag_stderr.contains(forbidden), "{diag_stderr}");
+    }
+    let find = |kind: &str| entries.iter().find(|e| e["kind"] == json!(kind)).unwrap();
+    assert_eq!(find("run_start")["payload"]["model_origin"], json!(origin));
+    let targets = find("route_resolved")["payload"]["targets"]
+        .as_array()
+        .unwrap();
+    assert!(targets.iter().any(|t| {
+        t["endpoint"] == "openai"
+            && t["provider"] == "openai"
+            && t["model"].is_null()
+            && t["origin"].is_null()
+    }));
+    assert!(targets.iter().any(|t| {
+        t["endpoint"] == "openai-responses" && t["provider"] == "openai" && t["model"] == "gpt-5"
+    }));
+    assert!(targets.iter().any(|t| {
+        t["endpoint"] == "runpod"
+            && t["provider"] == "runpod"
+            && t["model"] == "team/model"
+            && t["origin"] == "https://api.runpod.ai"
+    }));
+    let model_err = &find("model_error")["payload"];
+    assert_eq!(model_err["op"], json!("infer"));
+    assert_eq!(model_err["endpoint"], json!("gemini"));
+    assert_eq!(model_err["provider"], json!("gemini"));
+    assert_eq!(model_err["model"], json!("flash"));
+    assert_eq!(model_err["origin"], json!(origin));
+    assert_eq!(model_err["code"], json!("rejected"));
+    let run_end_msg = find("run_end")["payload"]["message"].as_str().unwrap_or("");
+    assert!(!run_end_msg.contains("PRIVATE_ROOT"), "{run_end_msg}");
+    assert!(!run_end_msg.contains("VERY_PRIVATE"), "{run_end_msg}");
+    assert!(!run_end_msg.contains("CANARY"), "{run_end_msg}");
+    assert!(run_end_msg.contains("keep_error_tag"), "{run_end_msg}");
+    assert!(diag_stderr.contains("keep_error_tag"), "{diag_stderr}");
+}
+
+#[test]
+fn trace_logs_rejected_key_and_setup_failures_without_leaking_userinfo() {
+    let temp = TempDir::new().unwrap();
+    let creds = temp.path().join("creds");
+    let prompt = temp.path().join("ask.md");
+    fs::write(
+        &prompt,
+        "---\nname: a\ndescription: Ask\nrunvil: 0\n---\n\n## Prep\n\n```lua\nvar.ready = true\n```\n\n## Ask\n\n```lua\nlocal ok = pcall(models.infer, models.get('fast'), 'hi')\nreturn ok and 'ok' or 'caught'\n```\n",
+    )
+    .unwrap();
+    let auth_srv = MockHttpServer::start(|mut stream| {
+        let _ = read_http_request(&mut stream);
+        let _ = stream.write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        );
+    });
+    let auth_url = format!("http://{}/v1beta", auth_srv.addr());
+    let journal = temp.path().join("runs.db");
+    let stop_out = isolated_bin(&creds)
+        .arg(&prompt)
+        .args([
+            "--journal",
+            journal.to_str().unwrap(),
+            "--stop-before",
+            "Ask",
+            "--role=fast=gemini/flash",
+        ])
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env("GEMINI_API_KEY", "AIzaSyTraceLoggingSecret99")
+        .env("GEMINI_BASE_URL", &auth_url)
+        .output()
+        .unwrap();
+    assert_eq!(stop_out.status.code(), Some(0));
+
+    let replay_trace = temp.path().join("replay-trace.jsonl");
+    let replay_out = isolated_bin(&creds)
+        .args([
+            "continue",
+            "1",
+            "--journal",
+            journal.to_str().unwrap(),
+            "--trace",
+            replay_trace.to_str().unwrap(),
+        ])
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env("GEMINI_API_KEY", "AIzaSyTraceLoggingSecret99")
+        .env("GEMINI_BASE_URL", &auth_url)
+        .output()
+        .unwrap();
+    auth_srv.stop();
+    assert_eq!(replay_out.status.code(), Some(0));
+    let (_, auth_entries) = read_trace_entries(&replay_trace);
+    assert!(
+        auth_entries
+            .iter()
+            .any(|e| e["kind"] == "route_resolved"
+                && e["payload"]["targets"][0]["endpoint"] == "gemini"),
+        "{auth_entries:?}"
+    );
+    let auth_err = &auth_entries
+        .iter()
+        .find(|e| e["kind"] == "model_error")
+        .unwrap()["payload"];
+    assert_eq!(auth_err["reason"], json!("provider_rejected_key"));
+    assert_eq!(auth_err["credential_env"], json!("GEMINI_API_KEY"));
+
+    let fail_trace = temp.path().join("setup-fail.jsonl");
+    let bad = run_traced(
+        &creds,
+        &prompt,
+        &fail_trace,
+        &[
+            "--error-format=json",
+            "--model=user:e@test.invalid/private",
+            "--role=fast=openai/ok",
+        ],
+        &[],
+    );
+    assert_eq!(bad.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(!stderr.contains("user:e@test.invalid"), "{stderr}");
+    let diag_json: Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(diag_json["code"], json!("provider.config"));
+    let (fail_raw, fail_entries) = read_trace_entries(&fail_trace);
+    assert!(!fail_raw.contains("user:e@test.invalid"), "{fail_raw}");
+    assert_eq!(fail_entries[0]["kind"], json!("route_failed"));
+    assert_eq!(fail_entries[0]["payload"]["code"], json!("invalid_value"));
+}
+
 fn store_stdin_key(creds_dir: &std::path::Path, provider: &str, secret: &str) {
     let mut child = bin()
         .args(["auth", "set", provider, "--stdin"])
@@ -719,4 +913,39 @@ fn store_stdin_key(creds_dir: &std::path::Path, provider: &str, secret: &str) {
         .write_all(format!("{secret}\n").as_bytes())
         .unwrap();
     assert_eq!(child.wait().unwrap().code(), Some(0));
+}
+
+fn run_traced(
+    creds: &std::path::Path,
+    prompt: &std::path::Path,
+    trace: &std::path::Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> std::process::Output {
+    let mut cmd = isolated_bin(creds);
+    cmd.env("no_proxy", "*")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .env_remove("RUNVIL_JOURNAL")
+        .arg(prompt)
+        .args(["--no-user-plugins", "--no-system-plugins", "--no-keyring"])
+        .args(args)
+        .arg(format!("--trace={}", trace.display()));
+    for &(key, val) in envs {
+        cmd.env(key, val);
+    }
+    cmd.output().unwrap()
+}
+
+fn read_trace_entries(path: &std::path::Path) -> (String, Vec<Value>) {
+    let raw = fs::read_to_string(path).unwrap();
+    let entries = raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect::<Vec<_>>();
+    (raw, entries)
 }

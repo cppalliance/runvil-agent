@@ -19,6 +19,7 @@ use serde_json::{Map, Value, json};
 
 use crate::discovery::ensure_parent_dir;
 use crate::redact::Redactor;
+use crate::runner::metadata::{Routes, Target, TraceRoute, redact_error_secrets};
 
 /// Destination for streaming redacted JSONL trace records (`--trace`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +97,7 @@ struct TraceState {
     next_run_id: i64,
     active_run_id: Option<RunId>,
     ended: bool,
+    private_paths: Vec<String>,
 }
 
 impl TraceRecorder {
@@ -145,8 +147,19 @@ impl TraceRecorder {
                 next_run_id: 1,
                 active_run_id: None,
                 ended: false,
+                private_paths: Vec::new(),
             }),
         })
+    }
+
+    pub(crate) fn record_private_path(&self, path: String) {
+        if path.len() <= 1 {
+            return;
+        }
+        let mut state = self.lock();
+        if !state.private_paths.contains(&path) {
+            state.private_paths.push(path);
+        }
     }
 
     pub(crate) fn emit_plugin_loaded(
@@ -180,6 +193,47 @@ impl TraceRecorder {
             "included_prompts": included_count,
         });
         self.emit_host_event("prompt_parsed", payload)
+    }
+
+    pub(crate) fn emit_route_event(&self, kind: &str, routes: &Routes) -> Result<(), Error> {
+        self.emit_host_event(kind, routes.trace_summary())
+    }
+
+    pub(crate) fn emit_route_target(&self, target: &Target) -> Result<(), Error> {
+        self.emit_host_event(
+            "route_resolved",
+            json!({
+                "route": "direct",
+                "targets": [target.trace_json()],
+            }),
+        )
+    }
+
+    pub(crate) fn emit_route_failed(&self, error: &Error) -> Result<(), Error> {
+        let reason = error.facts.get(&ErrorFact::Reason).and_then(Value::as_str);
+        let payload = json!({
+            "code": error.code.tag(),
+            "prose": error.code.prose(),
+            "reason": reason,
+            "credential_env": credential_env(error, reason),
+        });
+        self.emit_host_event("route_failed", payload)
+    }
+
+    pub(crate) fn emit_model_error(&self, op: &'static str, route: &TraceRoute, error: &Error) {
+        let reason = error.facts.get(&ErrorFact::Reason).and_then(Value::as_str);
+        let payload = json!({
+            "op": op,
+            "endpoint": route.endpoint,
+            "provider": route.provider,
+            "model": route.model,
+            "origin": route.origin,
+            "code": error.code.tag(),
+            "prose": error.code.prose(),
+            "reason": reason,
+            "credential_env": credential_env(error, reason),
+        });
+        let _ = self.emit_host_event("model_error", payload);
     }
 
     pub(crate) fn emit_forced_cancel(&self, reason: &str) {
@@ -275,10 +329,17 @@ impl TraceRecorder {
 
     fn record_end_sync(&self, run: RunId, result: &Result<String, Error>) -> Result<(), Error> {
         let mut state = self.lock();
+        let mut redactor = self.redactor.detached();
+        if let Err(error) = result {
+            for path in &state.private_paths {
+                redactor.add_secret(path);
+            }
+            redact_error_secrets(error, &mut redactor);
+        }
         state.ended = true;
         write_entry(
             &mut state,
-            &self.redactor,
+            &redactor,
             EntryMeta::host(TokioTimer.now(), Some(run.get()), "run_end"),
             run_end_payload(result),
         )
@@ -431,6 +492,26 @@ fn classify_event_kind(event: &Event) -> &'static str {
         | Event::LuaLibraryLoadFailed { .. } => "error",
         _ => "event",
     }
+}
+
+pub(crate) fn credential_env<'a>(error: &'a Error, reason: Option<&str>) -> Option<&'a str> {
+    matches!(
+        reason,
+        Some("provider_auth" | "provider_rejected_key" | "provider_empty_key")
+    )
+    .then(|| {
+        error
+            .facts
+            .get(&ErrorFact::Name)
+            .and_then(Value::as_str)
+            .filter(|name| {
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            })
+    })
+    .flatten()
 }
 
 fn run_end_payload(result: &Result<String, Error>) -> Value {

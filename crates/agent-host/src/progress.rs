@@ -1,6 +1,7 @@
 //! External run cancellation (`RunCancel`) and live progress telemetry
 //! (`RunProgress`, `ProgressSnapshot`) shared by CLI and daemon hosts.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -16,6 +17,7 @@ use crate::redact::Redactor;
 
 const MAX_RECENT_LOGS: usize = 10;
 const MAX_LOG_CHARS: usize = 240;
+const MAX_INFERENCE_FAILURES: usize = 16;
 
 /// Cloneable external cancellation handle passed to [`crate::execute_shared`].
 #[derive(Clone)]
@@ -111,8 +113,36 @@ pub struct ProgressSnapshot {
     pub last_message: String,
 }
 
+/// Sanitized summary of a route or model inference failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InferenceFailure {
+    /// Execution stage (`"setup"`, `"catalog"`, or `"infer"`).
+    pub op: String,
+    /// Sanitized endpoint identifier when known (for example `openai-responses`).
+    pub endpoint: Option<String>,
+    /// Sanitized provider name when known.
+    pub provider: Option<String>,
+    /// Sanitized model identifier when safe to expose.
+    pub model: Option<String>,
+    /// Sanitized HTTP origin when safe to expose.
+    pub origin: Option<String>,
+    /// Machine-readable Runvil error code tag.
+    pub code: String,
+    /// Machine-readable failure reason fact when present.
+    pub reason: Option<String>,
+    /// Validated credential environment variable name for auth failures.
+    pub credential_env: Option<String>,
+}
+
+struct ProgressState {
+    snapshot: ProgressSnapshot,
+    inference_failures: VecDeque<InferenceFailure>,
+    inference_failures_truncated: bool,
+    private_paths: Vec<String>,
+}
+
 struct ProgressInner {
-    state: Mutex<ProgressSnapshot>,
+    state: Mutex<ProgressState>,
     notify: Notify,
 }
 
@@ -144,7 +174,12 @@ impl RunProgress {
         Self {
             redactor: None,
             inner: Arc::new(ProgressInner {
-                state: Mutex::new(ProgressSnapshot::default()),
+                state: Mutex::new(ProgressState {
+                    snapshot: ProgressSnapshot::default(),
+                    inference_failures: VecDeque::new(),
+                    inference_failures_truncated: false,
+                    private_paths: Vec::new(),
+                }),
                 notify: Notify::new(),
             }),
         }
@@ -176,7 +211,100 @@ impl RunProgress {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .snapshot
             .clone()
+    }
+
+    /// Returns bounded recent sanitized inference and route failures in order.
+    #[must_use]
+    pub fn inference_failures(&self) -> Vec<InferenceFailure> {
+        let guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match &self.redactor {
+            Some(redactor) => guard
+                .inference_failures
+                .iter()
+                .map(|f| redact_inference_failure(f.clone(), redactor))
+                .collect(),
+            None => guard.inference_failures.iter().cloned().collect(),
+        }
+    }
+
+    /// Returns `true` if older inference failure observations were evicted.
+    #[must_use]
+    pub fn inference_failures_truncated(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .inference_failures_truncated
+    }
+
+    /// Drains any recorded private endpoint base paths for ephemeral diagnostic redaction.
+    #[must_use]
+    pub fn take_private_paths(&self) -> Vec<String> {
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut guard.private_paths)
+    }
+
+    pub(crate) fn record_private_path(&self, path: String) {
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !guard.private_paths.contains(&path) {
+            guard.private_paths.push(path);
+        }
+    }
+
+    pub(crate) fn mark_inference_history_incomplete(&self) {
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.inference_failures_truncated = true;
+    }
+
+    pub(crate) fn record_inference_failure(&self, failure: InferenceFailure) {
+        let redactor = self.redactor.clone().unwrap_or_default();
+        let failure = redact_inference_failure(failure, &redactor);
+        let mut line = format!("inference_error[{}]: code={}", failure.op, failure.code);
+        if let Some(provider) = &failure.provider {
+            line.push_str(" provider=");
+            line.push_str(provider);
+        }
+        if let Some(model) = &failure.model {
+            line.push_str(" model=");
+            line.push_str(model);
+        }
+        if let Some(origin) = &failure.origin {
+            line.push_str(" origin=");
+            line.push_str(origin);
+        }
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.inference_failures.len() >= MAX_INFERENCE_FAILURES {
+            guard.inference_failures.pop_front();
+            guard.inference_failures_truncated = true;
+        }
+        guard.inference_failures.push_back(failure);
+        push_log(&mut guard.snapshot, &line, &redactor);
+        guard.snapshot.sequence = guard.snapshot.sequence.saturating_add(1);
+        guard.snapshot.last_message = format_summary_line(&guard.snapshot);
+        drop(guard);
+        self.inner.notify.notify_waiters();
     }
 
     /// Waits until [`ProgressSnapshot::sequence`] advances past `after_seq`.
@@ -198,8 +326,8 @@ impl RunProgress {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        guard.sequence = guard.sequence.saturating_add(1);
-        guard.last_message = message.into();
+        guard.snapshot.sequence = guard.snapshot.sequence.saturating_add(1);
+        guard.snapshot.last_message = message.into();
         drop(guard);
         self.inner.notify.notify_waiters();
     }
@@ -220,33 +348,51 @@ impl RunProgress {
         match record.kind {
             RecordKind::Event => {
                 if let Some(ev) = event {
-                    changed |= apply_typed_event(&mut guard, ev, redactor);
+                    changed |= apply_typed_event(&mut guard.snapshot, ev, redactor);
                 } else {
-                    changed |= apply_payload_event(&mut guard, &record.payload, redactor);
+                    changed |= apply_payload_event(&mut guard.snapshot, &record.payload, redactor);
                 }
             }
             RecordKind::Effect => {
                 if record.payload.get("ToolCall").is_some() {
-                    guard.tool_calls = guard.tool_calls.saturating_add(1);
+                    guard.snapshot.tool_calls = guard.snapshot.tool_calls.saturating_add(1);
                     changed = true;
                 }
             }
             RecordKind::Answer => {
                 if let Some(chat) = record.payload.get("Chat") {
-                    guard.rounds = guard.rounds.saturating_add(1);
-                    accumulate_chat_tokens(&mut guard, chat);
+                    guard.snapshot.rounds = guard.snapshot.rounds.saturating_add(1);
+                    accumulate_chat_tokens(&mut guard.snapshot, chat);
                     changed = true;
                 }
             }
         }
 
         if changed {
-            guard.sequence = guard.sequence.saturating_add(1);
-            guard.last_message = format_summary_line(&guard);
+            guard.snapshot.sequence = guard.snapshot.sequence.saturating_add(1);
+            guard.snapshot.last_message = format_summary_line(&guard.snapshot);
             drop(guard);
             self.inner.notify.notify_waiters();
         }
     }
+}
+
+fn redact_inference_failure(
+    mut failure: InferenceFailure,
+    redactor: &Redactor,
+) -> InferenceFailure {
+    failure.endpoint = failure
+        .endpoint
+        .map(|s| redactor.redact_str(&s).into_owned());
+    failure.provider = failure
+        .provider
+        .map(|s| redactor.redact_str(&s).into_owned());
+    failure.model = failure.model.map(|s| redactor.redact_str(&s).into_owned());
+    failure.origin = failure.origin.map(|s| redactor.redact_str(&s).into_owned());
+    failure.credential_env = failure
+        .credential_env
+        .map(|s| redactor.redact_str(&s).into_owned());
+    failure
 }
 
 fn apply_typed_event(snap: &mut ProgressSnapshot, event: &Event, redactor: &Redactor) -> bool {
@@ -437,7 +583,19 @@ impl RecordObserver for ProgressObserver {
         event: Option<&Event>,
         replayed: bool,
     ) {
-        if !replayed {
+        if replayed {
+            // Replayed Chat.Err answers bypass live broker hooks; mark history
+            // incomplete so a rethrown replay error cannot inherit a live route.
+            if record.kind == RecordKind::Answer
+                && record
+                    .payload
+                    .get("Chat")
+                    .and_then(|c| c.get("Err"))
+                    .is_some()
+            {
+                self.progress.mark_inference_history_incomplete();
+            }
+        } else {
             self.progress.observe_record(record, event, &self.redactor);
         }
         if let Some(ref obs) = self.secondary {

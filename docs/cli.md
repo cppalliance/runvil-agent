@@ -190,7 +190,7 @@ Use a direct executable, optional literal arguments, an optional fixed `cwd` and
 | `--stop-before SECTION`, `--stop-after SECTION`, `--step-section`, `--step-effect` | One live breakpoint, optionally restricted by `--task ID`. |
 | `--until-before SECTION`, `--until-after SECTION`, `--until-record N` | Replay to a section (`--until-task ID`, `--occurrence N` starting at 1) or reuse the first N records. |
 | `--dump-store DIR` | Export unredacted `store/<chain>/` and `vfs/` files. Also on `inspect`. |
-| `--trace [PATH]` | Redacted JSONL to file or stderr (omitted or `-`). `model_origin` shows only the scheme, host and port of the first model route. |
+| `--trace [PATH]` | Redacted JSONL to file or stderr (omitted or `-`). `model_origin` shows only the scheme, host and port of the first model route. Emits `route_resolved` and `route_restored` (`route`, plus sanitized `targets` with `endpoint`, `provider`, `model`, `origin` on direct routes), `route_failed` (`code`, `prose`, `reason`, `credential_env`), and `model_error` (`op`, route fields, error fields) without exposing secrets or private paths. |
 
 ### Inspection options
 
@@ -232,12 +232,12 @@ Choose one `.cursor/mcp.json` configuration:
 For a collection, read `runvil://docs/workspaces`. Create files with your editor, then call `runvil_open` with `directory`. Query the returned `workspace` with `runvil_get_workspace` for prompt names and properties. Pass that ID with `prompt` for check, run and replay. A closed, expired or foreign ID fails. Open again after edits. Use `runvil_close` to release a handle. Admitted jobs retain the old collection.
 
 1. Call `runvil_doc` for the index, then pass `{"topics":["engine/models"]}` or read `runvil://docs/engine/models`. Try `runvil://docs/model-card`, `runvil_models` and `runvil_check`.
-2. For `runvil_run`, pass `model` as `endpoint/model`, supply `roles`, use the daemon's configured bindings or set `offline: true`. Set `journal` to record. Required journals default to `RUNVIL_JOURNAL`, then workdir, prompt parent or daemon run directory. `:memory:` lasts one execution. Separate concurrent writers.
+2. For `runvil_run`, pass `model` as `endpoint/model`, supply `roles`, use the daemon's configured bindings or set `offline: true`. Set `journal` to record. Required journals default to `RUNVIL_JOURNAL`, then workdir, prompt parent or daemon run directory. `:memory:` lasts one execution. Separate concurrent writers. Failed inference jobs include sanitized `inference_error` and `troubleshooting` fields alongside `diagnostic` and `error_text`.
 3. `wait_seconds: 0` returns immediately (default 25, max 120). Jobs survive disconnects. Poll `runvil_inspect` by `job_id`, even after `runvil_cancel`. Check `warnings` before shutdown.
 4. Inspect by `journal` and `run_id`. Set `at` to `pause_seq` and choose `view`: `summary`, `usage`, `events`, `effects`, `manifest`, `sources`, `rounds` or `details`. Select with `source`, `tail`, `read_store` or `read_vfs`.
 5. `runvil_replay` takes edits via `prompt` and cutoffs `until_before`, `until_after` or `until_seq` (0 repeats everything). `runvil_step` and `runvil_continue` fork at pause or end. Repeat `workdir` for disk access.
 
-Resources include `runvil://docs/index`, `runvil://docs/{topic}` and `runvil://models/roles`. The server also supports MCP `tasks/get`, `tasks/result`, `tasks/cancel` and `tasks/list`.
+Resources include `runvil://docs/index`, `runvil://docs/{topic}` and `runvil://models/roles` (startup role bindings scrubbed to `<provider>/<model>`, `<provider>`, or `null` when unsafe). `runvil_models` returns the same scrubbed startup `roles` and probes the current credential store unless `discover: false` is passed or the daemon runs with `--no-keyring` (which returns an empty `providers` list); restart the MCP daemon after credential or endpoint edits. The server also supports MCP `tasks/get`, `tasks/result`, `tasks/cancel` and `tasks/list`.
 
 ## Environment Variables & Exit Codes
 

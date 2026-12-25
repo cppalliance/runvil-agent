@@ -74,7 +74,11 @@ pub(crate) async fn read_resource(
         return Ok(("text/markdown", md));
     }
     if uri == "runvil://models/roles" {
-        let payload = json!({"storage":if no_keyring {"disabled (--no-keyring)"}else{"startup snapshot"},"roles":runtime.role_defaults()});
+        let roles = runtime.sanitized_role_defaults();
+        let payload = json!({
+            "storage": if no_keyring { "disabled (--no-keyring)" } else { "startup snapshot" },
+            "roles": roles,
+        });
         let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| String::from("{}"));
         return Ok(("application/json", text));
     }

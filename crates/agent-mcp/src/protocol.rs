@@ -17,7 +17,7 @@ pub(crate) const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 
 const SUPPORTED_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
-const MAX_ERROR_TEXT_CHARS: usize = 9_500;
+pub(crate) const MAX_ERROR_TEXT_CHARS: usize = 9_500;
 const MAX_INLINE_TEXT_CHARS: usize = 200_000;
 
 /// Concise (<1,500 chars) server instructions sent in `initialize.result.instructions`

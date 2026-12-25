@@ -4,7 +4,7 @@ mod continuation;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use harness_client::{RateLimit, TokioTimer, WebSearchResource};
 use runvil::harness::{HostResources, InferenceBroker, LiveServices, RunModels, RunRecorder};
@@ -17,9 +17,10 @@ use runvil_keys::KeyStore;
 use tokio::sync::OnceCell;
 
 use self::continuation::Continuation;
-use super::broker::{self, BrokerResolution};
-use super::metadata::{EndpointId, Routes, conflict};
+use super::broker::{self, BrokerResolution, RouteObservers};
+use super::metadata::{EndpointId, Routes, conflict, setup_inference_failure};
 use super::{ExecEnv, ModelOptions, Redactor, RunCancel, SharedRuntime};
+use crate::trace::TraceRecorder;
 
 #[derive(Clone)]
 pub(super) struct CredentialPolicy {
@@ -202,6 +203,17 @@ impl Routing {
         }
     }
 
+    pub(super) fn emit_trace(&self, recorder: &TraceRecorder) -> Result<(), Error> {
+        match self {
+            Self::Fresh { resolved, .. } => {
+                recorder.emit_route_event("route_resolved", &resolved.routes)
+            }
+            Self::Deferred { services, .. } => {
+                recorder.emit_route_event("route_restored", &services.routes)
+            }
+        }
+    }
+
     pub(super) fn resources(&self) -> Result<HostResources, Error> {
         let mut resources = HostResources::new();
         match self {
@@ -225,6 +237,7 @@ impl Routing {
         session: Option<&Session>,
         recorder: impl FnOnce() -> Arc<dyn RunRecorder>,
         args_json: String,
+        observers: RouteObservers,
     ) -> Result<RunSetup, Error> {
         let timer = Arc::new(TokioTimer);
         match self {
@@ -232,15 +245,22 @@ impl Routing {
                 services,
                 selected_model,
             } => {
+                let _ = services.observers.set(observers);
                 let session = session.ok_or_else(|| conflict("missing replay session"))?;
                 let mut setup = session.setup_deferred(services, timer)?;
                 setup.selected_model = selected_model;
                 Ok(setup)
             }
-            Self::Fresh { resolved, .. } => Ok(match session {
-                Some(session) => session.setup(resolved.broker, timer),
-                None => RunSetup::new(recorder(), resolved.broker, timer).args(args_json),
-            }),
+            Self::Fresh { resolved, .. } => {
+                for path in resolved.private_paths {
+                    observers.record_private_path(path);
+                }
+                let broker = broker::trace_broker(resolved.broker, resolved.routes, observers);
+                Ok(match session {
+                    Some(session) => session.setup(broker, timer),
+                    None => RunSetup::new(recorder(), broker, timer).args(args_json),
+                })
+            }
         }
     }
 }
@@ -257,6 +277,7 @@ pub(super) struct Services {
     models: BTreeMap<ModelId, BrokerSlot>,
     search: OnceCell<Result<WebSearchResource, Error>>,
     continuation: Continuation,
+    observers: OnceLock<RouteObservers>,
 }
 
 impl Services {
@@ -284,6 +305,7 @@ impl Services {
                 .collect(),
             search: OnceCell::new(),
             continuation,
+            observers: OnceLock::new(),
         }
     }
 
@@ -313,6 +335,33 @@ impl Services {
             .map_err(Clone::clone)
     }
 
+    fn trace_outcome<T>(
+        &self,
+        result: Result<T, Error>,
+        on_ok: impl FnOnce(&TraceRecorder, &T),
+    ) -> Result<T, Error> {
+        if let Some(observers) = self.observers.get() {
+            match &result {
+                Ok(val) => {
+                    if let Some(recorder) = &observers.trace {
+                        on_ok(recorder, val);
+                    }
+                }
+                Err(err) => {
+                    if let Some(recorder) = &observers.trace {
+                        let _ = recorder.emit_route_failed(err);
+                    }
+                    if let Some(progress) = &observers.progress
+                        && let Some(failure) = setup_inference_failure(err)
+                    {
+                        progress.record_inference_failure(failure);
+                    }
+                }
+            }
+        }
+        result
+    }
+
     async fn model(&self, id: &ModelId) -> Result<Arc<dyn InferenceBroker>, Error> {
         if self.options.offline {
             return Err(Error::unavailable());
@@ -320,16 +369,35 @@ impl Services {
         match &self.routes {
             Routes::Offline => Err(Error::unavailable()),
             Routes::Direct { targets, .. } => {
-                let target = targets
-                    .iter()
-                    .find(|t| t.matches(id))
-                    .ok_or_else(|| conflict("unrecorded direct model"))?;
-                broker::pinned_direct(
-                    target,
-                    self.credentials().await?,
-                    &mut self.redactor.clone(),
-                    &self.runtime,
-                )
+                let result = async {
+                    let target = targets
+                        .iter()
+                        .find(|t| t.matches(id))
+                        .ok_or_else(|| conflict("unrecorded direct model"))?;
+                    let broker = broker::pinned_direct(
+                        target,
+                        self.credentials().await?,
+                        &mut self.redactor.clone(),
+                        &self.runtime,
+                        self.observers.get(),
+                    )?;
+                    Ok((target, broker))
+                }
+                .await;
+                let (target, broker) = self.trace_outcome(result, |recorder, (target, _)| {
+                    let _ = recorder.emit_route_target(target);
+                })?;
+                match self.observers.get().cloned() {
+                    Some(observers) if !observers.is_empty() => Ok(broker::trace_broker(
+                        broker,
+                        Routes::Direct {
+                            targets: Vec::from([target.clone()]),
+                            brave: None,
+                        },
+                        observers,
+                    )),
+                    _ => Ok(broker),
+                }
             }
         }
     }

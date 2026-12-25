@@ -35,7 +35,7 @@ runvil hello.md --input Ada --offline
 
 This prints `Hello, Ada!`. `var` survives section changes. Every linked prompt needs `runvil: 0`.
 
-Use `runvil models` for IDs. Live runs need `--model endpoint/model`, `RUNVIL_MODEL` or a role binding such as `--role fast=gemini/gemini-2.5-flash`. For `web/search`, set `BRAVE_API_KEY` or use `runvil auth set brave`. `--offline` disables live inference and Brave search.
+Use `runvil models` (or MCP `runvil_models`) for IDs. Live runs need `--model endpoint/model`, `RUNVIL_MODEL` or a role binding such as `--role fast=gemini/gemini-2.5-flash`. For `web/search`, set `BRAVE_API_KEY` or use `runvil auth set brave`. `--offline` disables live inference and Brave search. Use `--trace` for redacted JSONL route and `model_error` events; MCP inference failures include sanitized `inference_error` and `troubleshooting` guidance.
 
 With `uses: [rag]`, create a shared index before research tasks, add fetched pages and keep each receipt ID. Query with that ID when checking a citation. See `runvil doc rag`. The journal retains source text and results. Lexical mode needs no model. For live hybrid retrieval, Agent uses a local CPU library and a verified cache at `~/.runvil/embeddings`. `RUNVIL_ONNX_RUNTIME` and `RUNVIL_EMBEDDINGS_DIR` override the absolute paths. Preinstall assets before an offline run.
 

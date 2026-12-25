@@ -25,6 +25,7 @@ const SECRET_PREFIXES: &[&str] = &[
     "AKIA",
     "AIza",
     "BSA",
+    "hf_",
     "rvk_",
     "rpa_",
     "sk-",
@@ -74,6 +75,19 @@ impl Redactor {
         unique.sort_unstable_by_key(|item| Reverse(item.len()));
         Self {
             secrets: Arc::new(RwLock::new(unique)),
+        }
+    }
+
+    /// Returns an independent copy whose future additions do not affect observers.
+    #[must_use]
+    pub fn detached(&self) -> Self {
+        let copy = self
+            .secrets
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        Self {
+            secrets: Arc::new(RwLock::new(copy)),
         }
     }
 

@@ -501,20 +501,63 @@ async fn handle_check(ctx: &ToolContext, args: &Map<String, Value>) -> ToolOutco
 }
 
 async fn handle_models(ctx: &ToolContext, args: &Map<String, Value>) -> ToolOutcome {
+    let roles = ctx.runtime.sanitized_role_defaults();
     if ctx.no_keyring {
         return ToolOutcome::ok(json!({
             "storage": "disabled (--no-keyring)",
-            "roles": {},
+            "roles": roles,
             "providers": [],
+            "troubleshooting": [
+                "Keyring and vault discovery are disabled (`--no-keyring`). Pass an explicit `<endpoint>/<model>` backed by environment API keys or restart the MCP daemon without `--no-keyring`."
+            ],
         }));
     }
     let store = ctx.open_store();
-    let roles = ctx.runtime.role_defaults();
     let discover = optional_bool(args, "discover").unwrap_or(true);
     let provider_filter = optional_str(args, "provider");
+    let mut troubleshooting = Vec::new();
     let providers = if discover {
         match discover_models(&store, provider_filter).await {
-            Ok(list) => serde_json::to_value(list).unwrap_or_else(|_| Value::Array(Vec::new())),
+            Ok(mut list) => {
+                let mut failed = Vec::new();
+                for provider in &mut list {
+                    if let Some(err) = &provider.error
+                        && !err.ends_with(" is not configured yet")
+                    {
+                        failed.push(provider.provider_id.clone());
+                        provider.error = Some(String::from(
+                            "live model discovery failed (check credentials, base URL, and network connectivity)",
+                        ));
+                    }
+                }
+                if list.is_empty() {
+                    if let Some(filter) = provider_filter {
+                        troubleshooting.push(format!(
+                            "Provider `{filter}` returned no discoverable model endpoints. Omit `provider` to list configured model providers."
+                        ));
+                    } else {
+                        troubleshooting.push(String::from(
+                            "No model providers are configured. Ask the user to run `runvil auth` (or set a provider API key in the environment) and restart the MCP daemon.",
+                        ));
+                    }
+                } else {
+                    if !failed.is_empty() {
+                        troubleshooting.push(format!(
+                            "Live discovery failed for: {}. Use a provider that returned models or ask the user to run `runvil auth test <provider>` and restart the MCP daemon after credential or URL changes.",
+                            failed.join(", ")
+                        ));
+                    }
+                    if !list
+                        .iter()
+                        .any(|p| p.error.is_none() && p.models.iter().any(|m| m.kind == "chat"))
+                    {
+                        troubleshooting.push(String::from(
+                            "No queried provider returned a usable chat model. Pass an explicit `<endpoint>/<model>` slug or ask the user to configure a provider with `runvil auth` and restart the MCP daemon.",
+                        ));
+                    }
+                }
+                serde_json::to_value(list).unwrap_or_else(|_| Value::Array(Vec::new()))
+            }
             Err(err) => {
                 return ToolOutcome::err(
                     "auth.discovery_error",
@@ -526,11 +569,15 @@ async fn handle_models(ctx: &ToolContext, args: &Map<String, Value>) -> ToolOutc
     } else {
         Value::Array(Vec::new())
     };
-    ToolOutcome::ok(json!({
+    let mut payload = json!({
         "storage": store.storage_kind().label(),
         "roles": roles,
         "providers": providers,
-    }))
+    });
+    if !troubleshooting.is_empty() {
+        payload["troubleshooting"] = Value::from(troubleshooting);
+    }
+    ToolOutcome::ok(payload)
 }
 
 fn handle_cancel(ctx: &ToolContext, args: &Map<String, Value>) -> ToolOutcome {
@@ -697,6 +744,7 @@ async fn handle_run(
             label: prompt.to_string_lossy().into_owned(),
             journal_path: effective_journal.map(|p| p.to_string_lossy().into_owned()),
             no_journal_note,
+            no_keyring: ctx.no_keyring,
         },
     );
 
@@ -790,6 +838,7 @@ async fn handle_replay_like(
             label,
             journal_path: journal.map(|p| p.to_string_lossy().into_owned()),
             no_journal_note: None,
+            no_keyring: ctx.no_keyring,
         },
     );
 

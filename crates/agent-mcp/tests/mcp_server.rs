@@ -1397,3 +1397,290 @@ async fn documented_workspace_is_session_bound_immutable_and_optional() {
     );
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn mcp_reports_inference_failures_with_troubleshooting_guidance() {
+    if std::env::var_os("RUNVIL_ISOLATED_MCP_TEST").is_none() {
+        let home = TempDir::new().expect("home");
+        let child = std::process::Command::new(std::env::current_exe().expect("exe"))
+            .args([
+                "--exact",
+                "mcp_reports_inference_failures_with_troubleshooting_guidance",
+            ])
+            .env_clear()
+            .envs(
+                [
+                    "PATH",
+                    "SystemRoot",
+                    "TEMP",
+                    "TMP",
+                    "TMPDIR",
+                    "LD_LIBRARY_PATH",
+                    "DYLD_FALLBACK_LIBRARY_PATH",
+                ]
+                .into_iter()
+                .filter_map(|k| std::env::var_os(k).map(|v| (k, v))),
+            )
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("NO_PROXY", "*")
+            .env("RUNVIL_ISOLATED_MCP_TEST", "1")
+            .output()
+            .expect("child");
+        assert!(child.status.success(), "{child:?}");
+        return;
+    }
+
+    let temp = TempDir::new().expect("tempdir");
+    let creds = temp.path().join("creds");
+    let prompt = temp.path().join("ask.md");
+    std::fs::write(&prompt, "---\nname: ask\ndescription: Ask\nrunvil: 0\n---\n\n## Ask\n\n```lua\nreturn models.infer(models.get('default'), 'hi')\n```\n").expect("w");
+    let drop_srv = MockHttp::start(|mut s| {
+        let _ = read_req(&mut s);
+    });
+    let auth_srv = MockHttp::start(|mut s| {
+        let _ = read_req(&mut s);
+        let _ = s.write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        );
+    });
+    let secret = "AIzaSyMcpPhase2Secret99";
+    let drop_origin = format!("http://{}", drop_srv.addr);
+    let store = agent_auth::CredentialStore::open_vault_only(creds.clone());
+    store.set("gemini", secret).expect("key");
+    store
+        .set_base_url(
+            "gemini",
+            Some(&format!("{drop_origin}/PRIVATE_ROOT/v1beta")),
+        )
+        .expect("url");
+    store.set("openai", "sk-mcp-phase2-secret99").expect("oai");
+    store
+        .set_base_url("openai", Some(&format!("http://{}/v1", auth_srv.addr)))
+        .expect("oai url");
+
+    let handle = start_server(ServeOptions {
+        port: 0,
+        no_keyring: false,
+        credentials_dir: Some(creds),
+        publish_daemon_file: false,
+        ..ServeOptions::default()
+    })
+    .await
+    .expect("start");
+    let client = loopback_client();
+    let (sid, _) = init_session(&client, &handle).await;
+
+    let res = call_tool(
+        &client,
+        &handle,
+        &sid,
+        10,
+        "runvil_run",
+        json!({
+            "prompt": prompt.to_string_lossy(), "model": "gemini/flash", "wait_seconds": 15
+        }),
+    )
+    .await;
+    assert_eq!(res["result"]["isError"], true, "{res}");
+    let sc = &res["result"]["structuredContent"];
+    assert_eq!(sc["inference_error"]["provider"], "gemini");
+    assert_eq!(sc["inference_error"]["model"], "flash");
+    assert_eq!(sc["inference_error"]["origin"], drop_origin);
+    assert_eq!(sc["inference_error"]["code"], "transport");
+    let full_raw = res.to_string();
+    assert!(!full_raw.contains("PRIVATE_ROOT"), "{full_raw}");
+    assert!(!full_raw.contains(secret), "{full_raw}");
+    assert!(
+        res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("= troubleshooting:")
+    );
+    assert!(
+        sc["troubleshooting"]
+            .as_array()
+            .expect("s")
+            .iter()
+            .any(|s| s.as_str().unwrap_or("").contains("runvil_models"))
+    );
+
+    let inspected = call_tool(
+        &client,
+        &handle,
+        &sid,
+        11,
+        "runvil_inspect",
+        json!({ "job_id": sc["job_id"] }),
+    )
+    .await;
+    assert_eq!(
+        inspected["result"]["structuredContent"]["inference_error"],
+        sc["inference_error"]
+    );
+
+    let models_res = call_tool(
+        &client,
+        &handle,
+        &sid,
+        12,
+        "runvil_models",
+        json!({ "provider": "gemini" }),
+    )
+    .await;
+    assert!(
+        models_res["result"]["structuredContent"]["troubleshooting"]
+            .as_array()
+            .expect("s")
+            .iter()
+            .any(|s| s.as_str().unwrap_or("").contains("gemini"))
+    );
+    let hf_res = call_tool(
+        &client,
+        &handle,
+        &sid,
+        16,
+        "runvil_models",
+        json!({ "provider": "hf" }),
+    )
+    .await;
+    assert_eq!(
+        hf_res["result"]["structuredContent"]["troubleshooting"],
+        json!([
+            "Provider `hf` returned no discoverable model endpoints. Omit `provider` to list configured model providers."
+        ])
+    );
+
+    let auth_res = call_tool(
+        &client,
+        &handle,
+        &sid,
+        14,
+        "runvil_run",
+        json!({
+            "prompt": prompt.to_string_lossy(), "model": "openai/gpt-5", "wait_seconds": 15
+        }),
+    )
+    .await;
+    assert_eq!(
+        auth_res["result"]["structuredContent"]["inference_error"]["reason"],
+        "provider_rejected_key"
+    );
+    assert_eq!(
+        auth_res["result"]["structuredContent"]["inference_error"]["credential_env"],
+        "OPENAI_API_KEY"
+    );
+    assert!(
+        auth_res["result"]["structuredContent"]["troubleshooting"]
+            .as_array()
+            .expect("s")
+            .iter()
+            .any(|s| s.as_str().unwrap_or("").contains("restart the MCP daemon"))
+    );
+
+    let no_model = call_tool(
+        &client,
+        &handle,
+        &sid,
+        15,
+        "runvil_run",
+        json!({
+            "prompt": prompt.to_string_lossy(), "wait_seconds": 15
+        }),
+    )
+    .await;
+    assert_eq!(
+        no_model["result"]["structuredContent"]["inference_error"]["op"],
+        "setup"
+    );
+    assert_eq!(
+        no_model["result"]["structuredContent"]["inference_error"]["reason"],
+        "provider_config"
+    );
+
+    let bad_ep = call_tool(
+        &client,
+        &handle,
+        &sid,
+        19,
+        "runvil_run",
+        json!({
+            "prompt": prompt.to_string_lossy(),
+            "model": "user:CANARY@test.invalid/private",
+            "wait_seconds": 15
+        }),
+    )
+    .await;
+    let bad_ep_raw = bad_ep.to_string();
+    assert!(!bad_ep_raw.contains("CANARY"), "{bad_ep_raw}");
+
+    handle.shutdown().await;
+    drop_srv.stop();
+    auth_srv.stop();
+
+    let role_creds = temp.path().join("role-creds");
+    let role_store = agent_auth::CredentialStore::open_vault_only(role_creds.clone());
+    role_store
+        .set("openai", "OpaqueCustomSecretToken77")
+        .expect("opaque key");
+    role_store
+        .set_role("fast", Some("runpod/depcanary/team/m"))
+        .expect("seed role");
+    role_store
+        .set_role("strong", Some("openai/OpaqueCustomSecretToken77"))
+        .expect("seed secret role");
+    let role_handle = start_server(ServeOptions {
+        port: 0,
+        no_keyring: false,
+        credentials_dir: Some(role_creds),
+        publish_daemon_file: false,
+        ..ServeOptions::default()
+    })
+    .await
+    .expect("start role server");
+    role_store
+        .set_role("fast", Some("openai/changed-after-start"))
+        .expect("mutate role");
+    let (role_sid, _) = init_session(&client, &role_handle).await;
+    let role_models = call_tool(
+        &client,
+        &role_handle,
+        &role_sid,
+        17,
+        "runvil_models",
+        json!({ "discover": false }),
+    )
+    .await;
+    assert_eq!(
+        role_models["result"]["structuredContent"]["roles"]["fast"],
+        "runpod"
+    );
+    assert_eq!(
+        role_models["result"]["structuredContent"]["roles"]["strong"],
+        "openai"
+    );
+    assert!(
+        !role_models
+            .to_string()
+            .contains("OpaqueCustomSecretToken77")
+    );
+    let (roles_status, _, roles_raw) = post_rpc(&client, &role_handle.mcp_url(), Some(&role_sid), &json!({
+        "jsonrpc": "2.0", "id": 18, "method": "resources/read", "params": { "uri": "runvil://models/roles" }
+    })).await;
+    assert_eq!(roles_status.as_u16(), 200);
+    let roles_doc: Value = serde_json::from_str(&roles_raw).expect("roles rpc");
+    let roles_body: Value = serde_json::from_str(
+        roles_doc["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("roles text"),
+    )
+    .expect("roles json");
+    assert_eq!(roles_body["roles"]["fast"], "runpod");
+    assert_eq!(roles_body["roles"]["strong"], "openai");
+    assert!(!roles_raw.contains("depcanary"), "{roles_raw}");
+    assert!(
+        !roles_raw.contains("OpaqueCustomSecretToken77"),
+        "{roles_raw}"
+    );
+    role_handle.shutdown().await;
+}
