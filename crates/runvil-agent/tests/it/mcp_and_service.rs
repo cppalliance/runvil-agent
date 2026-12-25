@@ -23,6 +23,80 @@ fn read_json_line(reader: &mut BufReader<std::process::ChildStdout>) -> Value {
 }
 
 #[test]
+fn model_help_matches_cli_mcp_tool_and_resources() {
+    let temp = TempDir::new().unwrap();
+    let mut bridge = bin()
+        .args(["mcp", "--port", "0", "--no-keyring", "--idle-timeout", "20"])
+        .env("RUNVIL_RUN_DIR", temp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = bridge.stdin.take().unwrap();
+    let mut stdout = BufReader::new(bridge.stdout.take().unwrap());
+    let initialize = json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":"2025-11-25"}});
+    writeln!(stdin, "{initialize}").unwrap();
+    let initialized = json!({"jsonrpc":"2.0", "method":"notifications/initialized"});
+    writeln!(stdin, "{initialized}").unwrap();
+    stdin.flush().unwrap();
+    assert_eq!(read_json_line(&mut stdout)["id"], 1);
+    let mut id = 1;
+    let mut request = |method: &str, params: Value| {
+        id += 1;
+        let frame = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
+        writeln!(stdin, "{frame}").unwrap();
+        stdin.flush().unwrap();
+        let response = read_json_line(&mut stdout);
+        assert_eq!(response["id"], id);
+        assert!(response.get("error").is_none(), "{response}");
+        response
+    };
+    // Compare the linked Engine's rendered topic, not a copy of sibling Markdown.
+    for topic in ["index", "engine/models", "cli", "std/read", "all"] {
+        let topics = if topic == "index" {
+            vec![]
+        } else {
+            vec![topic]
+        };
+        let cli = bin().arg("doc").args(&topics).output().unwrap();
+        assert!(cli.status.success(), "{cli:?}");
+        let markdown = String::from_utf8(cli.stdout).unwrap();
+        match topic {
+            "index" => assert!(markdown.contains("`engine/models`")),
+            "cli" => assert!(markdown.contains("`runvil doc engine/models`")),
+            "engine/models" => assert!(markdown.starts_with("# `engine/models`")),
+            "all" => assert_eq!(markdown.matches("## `engine/models`\n").count(), 1),
+            _ => {}
+        }
+        let tool = request(
+            "tools/call",
+            json!({"name":"runvil_doc", "arguments":{"topics":topics}}),
+        );
+        let resource = request(
+            "resources/read",
+            json!({"uri":format!("runvil://docs/{topic}")}),
+        );
+        let text = tool["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(tool["result"]["structuredContent"]["markdown"], text);
+        assert_eq!(resource["result"]["contents"][0]["text"], text);
+        // The CLI terminates stdout with a newline if the renderer omitted it.
+        assert_eq!(
+            markdown.strip_suffix('\n').unwrap(),
+            text.strip_suffix('\n').unwrap_or(text),
+            "{topic}"
+        );
+    }
+    drop(stdin);
+    assert!(bridge.wait().unwrap().success());
+    let stopped = bin()
+        .args(["service", "stop", "--json"])
+        .env("RUNVIL_RUN_DIR", temp.path())
+        .output()
+        .unwrap();
+    assert!(stopped.status.success());
+}
+
+#[test]
 fn mcp_reports_the_journal_used_for_a_store_dump() {
     check_implicit_recording(false);
 }

@@ -167,6 +167,9 @@ fn prepare_compact_rows(args: &InspectArgs, rows: &mut [StoredRecord], redactor:
     if args.events {
         InspectQuery::compact_events(rows);
     }
+    if args.effects {
+        InspectQuery::compact_effects(rows);
+    }
     // The text renderer previews only the beginning of each payload. Match
     // secrets against the whole value first, before a preview can split one.
     if !args.json && (args.events || args.effects) {

@@ -10,6 +10,10 @@ use std::time::Duration;
 
 use agent_host::{InspectKind, InspectQuery, Redactor, inspect_run_json, list_runs_json};
 use runvil::harness::{Record, RecordKind, RunId};
+use runvil_client::{
+    Block, BlockKind, CallMetrics, InferenceResponse, Message, Role, StopReason, Usage,
+    gateway_protocol,
+};
 use runvil_journal::{Journal, StoredRecord};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -48,7 +52,7 @@ fn two_round_gateway() -> (common::MockHttpServer, Receiver<()>, Sender<()>) {
     let (release, resume) = mpsc::channel();
     let calls = AtomicUsize::new(0);
     let gateway = common::MockHttpServer::start(move |mut stream| {
-        let Some((header, _)) = common::read_http_request(&mut stream) else {
+        let Some((header, body)) = common::read_http_request(&mut stream) else {
             return;
         };
         let response = if header.starts_with("GET /v1/models") {
@@ -59,22 +63,28 @@ fn two_round_gateway() -> (common::MockHttpServer, Receiver<()>, Sender<()>) {
             });
             common::http_ok_response("application/json", &models.to_string())
         } else {
-            assert!(header.starts_with("POST /v1/chat/completions"));
+            assert!(header.starts_with("POST /v1/infer "));
+            let request = gateway_protocol::decode_request(&body)
+                .unwrap_or_else(|err| panic!("invalid Gateway request: {err}"));
+            assert_eq!(request.model().name(), "mock-model");
             if calls.fetch_add(1, Ordering::SeqCst) == 1 {
                 let _ = waiting.send(());
                 let _ = resume.recv_timeout(Duration::from_secs(20));
             }
-            let part = json!({
-                "model": "mock-model",
-                "choices": [{"index": 0, "delta": {"content": "private-reply", "reasoning_content": "private-reasoning"}, "finish_reason": null}]
-            });
-            let end = json!({
-                "model": "mock-model",
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150}
-            });
-            let body = format!("data: {part}\n\ndata: {end}\n\ndata: [DONE]\n\n");
-            common::http_ok_response("text/event-stream", &body)
+            let blocks = vec![
+                Block::new(BlockKind::Reasoning {
+                    text: Some("private-reasoning".into()),
+                }),
+                Block::text("private-reply"),
+            ];
+            let reply = InferenceResponse::new(
+                "mock-model",
+                vec![Message::new(Role::Assistant, blocks)],
+                StopReason::Stop,
+            )
+            .unwrap_or_else(|err| panic!("invalid Gateway reply: {err}"))
+            .with_metrics(CallMetrics::new().with_usage(Some(Usage::new(120, 30, 150))));
+            common::gateway_reply(&reply)
         };
         let _ = stream.write_all(&response);
     });

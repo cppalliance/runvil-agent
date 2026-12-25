@@ -18,21 +18,21 @@ base64 = "0.23"
 # bashkit-plugin = { package = "plugin-bashkit", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-bashkit", rev = "60a59f7d7f4ab4379b998b0d231602cf71b3e4df", default-features = false }
 bytes = "1"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
-harness-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "06d3c5a1f93404cceeb24583b3734d1573c1b520" }
+harness-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "04021488d2a5283536b78c957796a76cf0b9e1c0" }
 http = "1"
 http-body-util = "0.1"
 httparse = "1"
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["http1", "server", "server-graceful", "tokio"] }
-lexical-plugin = { package = "plugin-lexical", version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "06d3c5a1f93404cceeb24583b3734d1573c1b520", default-features = false }
+lexical-plugin = { package = "plugin-lexical", version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "04021488d2a5283536b78c957796a76cf0b9e1c0", default-features = false }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 rand = "0.9"
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls", "system-proxy"] }
 rpassword = "7.5"
-runvil = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "06d3c5a1f93404cceeb24583b3734d1573c1b520" }
-runvil-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "06d3c5a1f93404cceeb24583b3734d1573c1b520" }
-runvil-journal = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "06d3c5a1f93404cceeb24583b3734d1573c1b520" }
-runvil-keys = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "06d3c5a1f93404cceeb24583b3734d1573c1b520" }
+runvil = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "04021488d2a5283536b78c957796a76cf0b9e1c0" }
+runvil-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "04021488d2a5283536b78c957796a76cf0b9e1c0" }
+runvil-journal = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "04021488d2a5283536b78c957796a76cf0b9e1c0" }
+runvil-keys = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "04021488d2a5283536b78c957796a76cf0b9e1c0" }
 runvil-plugin-sdk = { version = "0.12.0", git = "https://github.com/cppalliance/runvil-plugin-api", rev = "3b4e2085b86d1192bbffc06e5e51fefa8f5cc83a" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

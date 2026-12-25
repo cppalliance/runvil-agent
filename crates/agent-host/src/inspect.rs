@@ -138,6 +138,36 @@ impl InspectQuery {
         }
     }
 
+    /// Keep visible conversation blocks in compact effects. A later round
+    /// can repeat reasoning and provider replay data from earlier turns.
+    /// Apply only to display copies after extracting full details.
+    pub fn compact_effects(records: &mut [StoredRecord]) {
+        for stored in records {
+            if stored.record.kind != RecordKind::Effect {
+                continue;
+            }
+            let Some(Value::Array(messages)) = stored.record.payload.pointer_mut("/Chat/messages")
+            else {
+                continue;
+            };
+            for message in messages.iter_mut().filter_map(Value::as_object_mut) {
+                message.remove("replay");
+                let Some(Value::Array(blocks)) = message.get_mut("blocks") else {
+                    continue;
+                };
+                for block in blocks.iter_mut().filter_map(Value::as_object_mut) {
+                    block.remove("replay");
+                    if matches!(
+                        block.get("type").and_then(Value::as_str),
+                        Some("reasoning" | "opaque")
+                    ) {
+                        block.retain(|key, _| key == "type");
+                    }
+                }
+            }
+        }
+    }
+
     /// Reads the saved terminal snapshot, including the clean prefix of a pause.
     /// Explicit cutoffs and runs predating snapshots use the recorded operations.
     ///
@@ -403,8 +433,10 @@ pub async fn inspect_run_json(
     let cutoff = query
         .at
         .map_or(all_stored.len(), |seq| seq.min(all_stored.len()));
-    if query.kind == InspectKind::Events {
-        InspectQuery::compact_events(&mut all_stored[..cutoff]);
+    match query.kind {
+        InspectKind::Events => InspectQuery::compact_events(&mut all_stored[..cutoff]),
+        InspectKind::Effects => InspectQuery::compact_effects(&mut all_stored[..cutoff]),
+        _ => {}
     }
     let stored_slice = &all_stored[..cutoff];
     let plain_slice: Vec<Record> = stored_slice.iter().map(|s| s.record.clone()).collect();
@@ -820,6 +852,31 @@ fn record_json(seq: usize, record: &Record, metrics: Option<&Value>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_chat_keeps_visible_text_and_block_positions_without_replay_data() {
+        let mut rows = [StoredRecord {
+            record: Record {
+                task_id: "0".into(),
+                task_seq: 1,
+                effect_id: Some(1),
+                kind: RecordKind::Effect,
+                payload: json!({"Chat":{"messages":[{"role":"assistant", "replay":"private", "blocks":[
+                    {"type":"reasoning","text":"private"},
+                    {"type":"opaque","payload":"private"},
+                    {"type":"text","text":"answer","replay":"private"}
+                ]}]}}),
+            },
+            answer: None,
+        }];
+        InspectQuery::compact_effects(&mut rows);
+        assert_eq!(
+            rows[0].record.payload["Chat"]["messages"][0],
+            json!({"role":"assistant", "blocks":[
+                {"type":"reasoning"}, {"type":"opaque"}, {"type":"text","text":"answer"}
+            ]})
+        );
+    }
 
     #[test]
     fn file_preview_classifies_only_visible_bytes_and_respects_char_boundaries() {

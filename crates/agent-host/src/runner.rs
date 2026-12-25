@@ -16,7 +16,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use harness_client::TokioTimer;
 use runvil::harness::{RunId, RunRecorder};
 use runvil::plugin::{Pack, PackInfo, ToolContext};
 use runvil::vfs::{RealBackend, VfsRef};
@@ -1108,9 +1107,9 @@ async fn build_run_setup(
     let resources = routing
         .resources()
         .map_err(|error| plugin_failure(vec![error], Some(&env.assets.discovery)))?;
-    let broker_res = routing.resolved;
+    let (routes, search_rps) = routing.metadata();
     if let Some(session) = &env.jstate.session {
-        let metadata = metadata::snapshot(env, &broker_res.routes, routing.search_rps);
+        let metadata = metadata::snapshot(env, routes, search_rps);
         session
             .set_metadata(metadata)
             .map_err(|source| HostError::Journal {
@@ -1122,14 +1121,14 @@ async fn build_run_setup(
         env,
         parsed.frontmatter().name(),
         included_prompts,
-        broker_res.routes.trace_origin(),
+        routes.trace_origin(),
     )
     .map_err(|error| HostError::Runtime {
         error: Box::new(error),
         notes: Vec::new(),
     })?;
 
-    let setup = if let Some(ref session) = env.jstate.session {
+    if let Some(ref session) = env.jstate.session {
         let trace_obs = trace_recorder
             .as_ref()
             .map(|rec| Arc::clone(rec) as Arc<dyn RecordObserver>);
@@ -1142,39 +1141,25 @@ async fn build_run_setup(
         } else if let Some(obs) = trace_obs {
             session.set_observer(obs);
         }
-        session
-            .setup(broker_res.broker, Arc::new(TokioTimer))
-            .map_err(|error| enrich_parse_error(error, &env.assets.discovery, &[], &[]))?
-    } else {
+    }
+    let recorder = || -> Arc<dyn RunRecorder> {
         let base_recorder: Arc<dyn RunRecorder> = match &trace_recorder {
             Some(recorder) => Arc::clone(recorder) as Arc<dyn RunRecorder>,
             None => Arc::new(NoopRecorder::new()),
         };
-        let recorder: Arc<dyn RunRecorder> = match &env.hooks.progress {
+        match &env.hooks.progress {
             Some(prog) => Arc::new(ProgressRecorder::new(
                 base_recorder,
                 prog.clone(),
                 env.redactor.clone(),
             )),
             None => base_recorder,
-        };
-        RunSetup::new(recorder, broker_res.broker, Arc::new(TokioTimer)).args(args_json)
-    };
-    let mut setup = setup.vfs(vfs).resources(resources);
-    if routing.services.is_none() && matches!(broker_res.routes, metadata::Routes::Direct { .. }) {
-        // The archive keeps the original display slug in Launch.model.
-        // Session interprets it as a Gateway name, so restore the exact ID.
-        if env.jstate.session.is_some() {
-            setup.selected_model = setup.broker.model_selection().selected_model;
         }
-    } else {
-        setup.selected_model = broker_res.selected_model;
-        setup.role_models = broker_res.role_models;
-    }
-    if let Some(services) = routing.services {
-        setup = setup.live_services(services);
-    }
-    Ok((setup, trace_recorder))
+    };
+    let setup = routing
+        .setup(env.jstate.session.as_ref(), recorder, args_json)
+        .map_err(|error| enrich_parse_error(error, &env.assets.discovery, &[], &[]))?;
+    Ok((setup.vfs(vfs).resources(resources), trace_recorder))
 }
 
 async fn drive_and_finalize(

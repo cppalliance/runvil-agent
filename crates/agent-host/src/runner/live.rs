@@ -6,15 +6,13 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use harness_client::{RateLimit, WebSearchResource};
-use runvil::effect::Round;
-use runvil::harness::{
-    HostResources, InferenceBroker, LiveServices, LiveTarget, PieceSink, RunModels,
-};
-use runvil::model::{Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, ModelId};
+use harness_client::{RateLimit, TokioTimer, WebSearchResource};
+use runvil::harness::{HostResources, InferenceBroker, LiveServices, RunModels, RunRecorder};
+use runvil::model::ModelId;
 use runvil::vfs::{AcquireContext, ExecId, RealBackend, Vfs, VfsAccess, VfsError, VfsRef};
-use runvil::{BoxFuture, Error, ErrorCode, ErrorFact, ToolInfo};
+use runvil::{BoxFuture, Error, ErrorCode, ErrorFact, RunSetup, ToolId};
 use runvil_client::with_fact;
+use runvil_journal::Session;
 use runvil_keys::KeyStore;
 use tokio::sync::OnceCell;
 
@@ -121,10 +119,15 @@ impl SharedRuntime {
     }
 }
 
-pub(super) struct Routing {
-    pub(super) resolved: BrokerResolution,
-    pub(super) services: Option<Arc<Services>>,
-    pub(super) search_rps: Option<f64>,
+pub(super) enum Routing {
+    Fresh {
+        resolved: Box<BrokerResolution>,
+        search_rps: Option<f64>,
+    },
+    Deferred {
+        services: Arc<Services>,
+        selected_model: Option<ModelId>,
+    },
 }
 
 fn replay_search_rps(cli: Option<f64>, saved: &serde_json::Value) -> Result<Option<f64>, Error> {
@@ -153,21 +156,14 @@ impl Routing {
                 runtime.clone(),
                 options.clone(),
                 env.redactor.clone(),
-                routes.clone(),
+                routes,
                 search_rps,
                 &pinned.models,
                 continuation,
             ));
-            return Ok(Self {
-                resolved: BrokerResolution {
-                    broker: services.clone(),
-                    routes,
-                    web_search: None,
-                    selected_model,
-                    role_models: BTreeMap::new(),
-                },
-                services: Some(services),
-                search_rps,
+            return Ok(Self::Deferred {
+                services,
+                selected_model,
             });
         }
         let search_rps = broker::resolve_search_rps(env.request.model.search_rps)?;
@@ -181,26 +177,75 @@ impl Routing {
                 async |options, redactor| runtime.resolve_options(options, redactor).await,
             )
             .await?;
-        Ok(Self {
-            resolved,
-            services: None,
+        Ok(Self::Fresh {
+            resolved: Box::new(resolved),
             search_rps,
         })
     }
 
+    pub(super) fn metadata(&self) -> (&Routes, Option<f64>) {
+        match self {
+            Self::Fresh {
+                resolved,
+                search_rps,
+            } => (&resolved.routes, *search_rps),
+            Self::Deferred { services, .. } => (&services.routes, services.search_rps),
+        }
+    }
+
     pub(super) fn resources(&self) -> Result<HostResources, Error> {
-        let services = self.services.clone();
-        let current = self.resolved.web_search.clone();
         let mut resources = HostResources::new();
-        harness_client::provide_web_search(&mut resources, move || {
-            if let Some(live) = &services {
-                live.search.get()?.as_ref().ok().cloned()
-            } else {
-                current.clone()
+        match self {
+            Self::Fresh { resolved, .. } => {
+                let current = resolved.web_search.clone();
+                harness_client::provide_web_search(&mut resources, move || current.clone())
             }
-        })
+            Self::Deferred { services, .. } => {
+                let live = Arc::clone(services);
+                harness_client::provide_web_search(&mut resources, move || {
+                    live.search.get()?.as_ref().ok().cloned()
+                })
+            }
+        }
         .map_err(|err| with_fact(err, ErrorFact::Reason, "plugin_resources"))?;
         Ok(resources)
+    }
+
+    pub(super) fn setup(
+        self,
+        session: Option<&Session>,
+        recorder: impl FnOnce() -> Arc<dyn RunRecorder>,
+        args_json: String,
+    ) -> Result<RunSetup, Error> {
+        let timer = Arc::new(TokioTimer);
+        match self {
+            Self::Deferred {
+                services,
+                selected_model,
+            } => {
+                let session = session.ok_or_else(|| conflict("missing replay session"))?;
+                let mut setup = session.setup_deferred(services, timer)?;
+                setup.selected_model = selected_model;
+                Ok(setup)
+            }
+            Self::Fresh { resolved, .. } => {
+                let mut setup = if let Some(session) = session {
+                    let mut setup = session.setup(Arc::clone(&resolved.broker), timer)?;
+                    // Launch.model is a display slug. Restore the exact direct ID.
+                    if matches!(resolved.routes, Routes::Direct { .. }) {
+                        setup.selected_model = resolved.broker.model_selection().selected_model;
+                    }
+                    setup
+                } else {
+                    RunSetup::new(recorder(), resolved.broker, timer).args(args_json)
+                };
+                if !matches!(resolved.routes, Routes::Direct { .. }) {
+                    setup.selected_model = resolved.selected_model;
+                    setup.role_models = resolved.role_models;
+                }
+                Ok(setup)
+            }
+        }
     }
 }
 
@@ -343,59 +388,31 @@ impl LiveServices for Services {
         self.continuation.check(packs)
     }
 
-    fn prepare<'a>(&'a self, target: LiveTarget<'a>) -> BoxFuture<'a, Result<(), Error>> {
+    fn resolve_broker<'a>(
+        &'a self,
+        id: &'a ModelId,
+    ) -> BoxFuture<'a, Result<Arc<dyn InferenceBroker>, Error>> {
         Box::pin(async move {
-            match target {
-                LiveTarget::Model(id) => {
-                    let slot = self
-                        .models
-                        .get(id)
-                        .ok_or_else(|| conflict("unrecorded model"))?;
-                    slot.get_or_init(|| self.model(id))
-                        .await
-                        .as_ref()
-                        .map_err(Clone::clone)?;
-                }
-                LiveTarget::Tool(tool) => {
-                    self.continuation.check(&[tool.pack()])?;
-                    if tool.to_string() == "web/search" {
-                        self.search
-                            .get_or_init(|| self.web_search())
-                            .await
-                            .as_ref()
-                            .map_err(Clone::clone)?;
-                    }
-                }
+            let slot = self
+                .models
+                .get(id)
+                .ok_or_else(|| conflict("unrecorded model"))?;
+            slot.get_or_init(|| self.model(id)).await.clone()
+        })
+    }
+
+    fn prepare_tool<'a>(&'a self, tool: &'a ToolId) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            self.continuation.check(&[tool.pack()])?;
+            if tool.to_string() == "web/search" {
+                self.search
+                    .get_or_init(|| self.web_search())
+                    .await
+                    .as_ref()
+                    .map_err(Clone::clone)?;
             }
             Ok(())
         })
-    }
-}
-
-// A pinned run restores its catalog from history. Asking for a live catalog
-// could change the selected model before the first recorded effect.
-impl InferenceBroker for Services {
-    fn models(&self) -> BoxFuture<'static, Result<ModelCatalog, Error>> {
-        Box::pin(async { Err(conflict("the recorded catalog was not restored")) })
-    }
-
-    fn supports_streaming(&self) -> bool {
-        !self.options.offline && !matches!(self.routes, Routes::Offline)
-    }
-
-    fn chat(
-        &self,
-        binding: ModelBinding,
-        messages: Vec<Message>,
-        tools: Vec<Arc<ToolInfo>>,
-        options: CompletionOptions,
-        round: Round,
-        on_piece: Option<PieceSink>,
-    ) -> BoxFuture<'static, Result<Box<Completion>, Error>> {
-        let Some(Ok(broker)) = self.models.get(binding.id()).and_then(OnceCell::get) else {
-            return Box::pin(async { Err(conflict("live model was not prepared")) });
-        };
-        broker.chat(binding, messages, tools, options, round, on_piece)
     }
 }
 
@@ -446,7 +463,7 @@ pub(super) fn vfs(env: &ExecEnv) -> Result<VfsRef, Error> {
 mod tests {
     use std::fs;
 
-    use runvil::ToolId;
+    use runvil::model::ModelCatalog;
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -736,10 +753,22 @@ mod tests {
         let first = ModelId::new("local-test", "one").unwrap();
         let second = ModelId::new("local-test", "two").unwrap();
         assert!(!services.credentials.initialized());
-        services.prepare(LiveTarget::Model(&first)).await.unwrap();
+        let resolved = services.resolve_broker(&first).await.unwrap();
+        assert_eq!(
+            resolved.model_selection().selected_model.as_ref(),
+            Some(&first)
+        );
         assert!(!services.models[&second].initialized());
         save("second-test-key");
-        services.prepare(LiveTarget::Model(&second)).await.unwrap();
+        let other = services.resolve_broker(&second).await.unwrap();
+        assert_eq!(
+            other.model_selection().selected_model.as_ref(),
+            Some(&second)
+        );
+        assert!(Arc::ptr_eq(
+            &resolved,
+            &services.resolve_broker(&first).await.unwrap()
+        ));
         let snapshot = services.credentials().await.unwrap();
         let key = |options: &ModelOptions| {
             options
@@ -806,15 +835,11 @@ mod tests {
         let foreign = ModelId::gateway("not-in-catalog").unwrap();
         let local = ToolId::parse("std/read").unwrap();
         let web = ToolId::parse("web/search").unwrap();
-        assert!(services.models().await.is_err());
-        assert!(services.prepare(LiveTarget::Model(&foreign)).await.is_err());
-        services.prepare(LiveTarget::Tool(&local)).await.unwrap();
+        assert!(services.resolve_broker(&foreign).await.is_err());
+        services.prepare_tool(&local).await.unwrap();
         assert!(!services.credentials.initialized());
         assert_eq!(redactor.redact_str(secret), secret);
-        let (a, b) = tokio::join!(
-            services.prepare(LiveTarget::Tool(&web)),
-            services.prepare(LiveTarget::Tool(&web))
-        );
+        let (a, b) = tokio::join!(services.prepare_tool(&web), services.prepare_tool(&web));
         a.unwrap();
         b.unwrap();
         assert!(services.credentials.initialized());

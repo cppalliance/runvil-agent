@@ -70,7 +70,10 @@ No hunting through stale wikis or stuffing megabytes of docs into context. Every
 ```sh
 runvil --help-model                    # Compact entry card + live scope index
 runvil doc engine/language engine/tasks # Pull only the exact topics you need
+runvil doc engine/models               # Model options in this binary
 ```
+
+Over MCP, call `runvil_doc` with `{"topics":["engine/models"]}` or read `runvil://docs/engine/models`. The daemon serves its own embedded help, so check its version if it differs from your CLI.
 
 ## Hello World
 
@@ -95,6 +98,21 @@ return models.infer(prose .. "\n\nCaller: " .. (args.text or "world"))
 ```sh
 runvil hello.md --model anthropic/claude-sonnet-4-6 --input "Ada"
 ```
+
+## Choose a model and reasoning level
+
+`runvil models --provider anthropic` queries live model IDs. Use `--model` for the default and `--role strong=anthropic/claude-opus-4-6` for a specific job. Direct calls work independently of the optional Gateway. With a Gateway, check its catalog and supported controls.
+
+The Core pin `04021488` supports `models.use("strong", {max_tokens = 8192})` to switch models and cap generation. The following replacement for the Lua block above needs a build with [local Core changes](CONTRIBUTING.md#work-on-agent-with-local-dependencies) or a later pin whose `engine/models` documents these controls:
+
+```lua
+local review = models.get("strong", { effort = "highest", max_tokens = 8192 })
+return models.infer(review, prose .. "\n\nCaller: " .. (args.text or "world"))
+```
+
+`get` leaves the current model alone. The deployment profile resolves `highest` to an advertised level, available as `review.effort`. On a model with a native token budget, try `thinking_budget = 2048` instead, within its `budget_range`. This requests reasoning tokens, not a fixed spend. Check the deployment's output ceiling and context window separately, especially on smaller local servers.
+
+Add `--journal runs.db` to record. With the returned ID, `runvil inspect 1 --journal runs.db --manifest --rounds --json` shows the saved catalog and model bindings. In newer recordings, compare `requested_options` with resolved `options`. See `runvil doc cli` for the underlying Chat records and replay rules.
 
 ## Install
 

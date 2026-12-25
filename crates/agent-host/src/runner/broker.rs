@@ -671,7 +671,7 @@ pub(super) fn non_empty_env(name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use runvil_client::{Message, ModelBinding, ModelInvocation, ReplyOrigin, Round, RoundId};
+    use runvil_client::InferenceRequest;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
@@ -683,22 +683,8 @@ mod tests {
         delay: u64,
         response: &[u8],
     ) -> Error {
-        let binding = ModelBinding::new(
-            "default",
-            "",
-            broker.model_selection().selected_model.unwrap(),
-            ModelInvocation::new(),
-            None,
-        );
-        let options = binding.completion_options();
-        let mut reply = broker.chat(
-            binding,
-            vec![Message::user("hi")],
-            vec![],
-            options,
-            Round::new(RoundId::new(0), ReplyOrigin::Chat),
-            None,
-        );
+        let model = broker.model_selection().selected_model.unwrap();
+        let mut reply = broker.infer(InferenceRequest::prompt(model, "hi"), None);
         let serve = async {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);

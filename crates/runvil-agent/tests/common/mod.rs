@@ -8,6 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use runvil_client::{
+    BlockIndex, BlockKind, CallMetrics, Delta, InferenceEvent, InferenceResponse, Role, ToolCall,
+    Usage, gateway_protocol,
+};
 use serde_json::{Value, json};
 
 const HTTP_NOT_FOUND: &[u8] =
@@ -239,8 +243,8 @@ fn handle_mock_http(stream: &mut TcpStream, chats: &AtomicUsize, searches: &Atom
         reply_models(stream);
     } else if first_line.starts_with("POST /v1/tools/web_search") {
         reply_web_search(stream, &body, searches);
-    } else if first_line.starts_with("POST /v1/chat/completions") {
-        reply_chat_completions(stream, &body, chats);
+    } else if first_line.starts_with("POST /v1/infer ") {
+        reply_infer(stream, &body, chats);
     } else {
         let _ = stream.write_all(HTTP_NOT_FOUND);
     }
@@ -278,70 +282,56 @@ fn reply_web_search(stream: &mut TcpStream, body: &[u8], searches: &AtomicUsize)
     let _ = stream.write_all(&http_ok_response("application/json", &json_body));
 }
 
-fn reply_chat_completions(stream: &mut TcpStream, body: &[u8], chats: &AtomicUsize) {
+fn reply_infer(stream: &mut TcpStream, body: &[u8], chats: &AtomicUsize) {
     let call_num = chats.fetch_add(1, Ordering::SeqCst) + 1;
-    let req_json = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
-    let (last_role, last_text) =
-        if let Some([.., last_msg]) = req_json["messages"].as_array().map(Vec::as_slice) {
-            (
-                last_msg["role"].as_str().unwrap_or(""),
-                last_msg["content"].as_str().unwrap_or(""),
-            )
-        } else {
-            ("", "")
-        };
-
-    if last_role == "user"
-        && let Some(query) = last_text.strip_prefix("need-web-search:")
+    let request = gateway_protocol::decode_request(body).unwrap();
+    assert_eq!(request.model().name(), "mock-model");
+    let last = request.messages().last().unwrap();
+    let reply = if last.role() == Role::User
+        && let Some(query) = last.content().strip_prefix("need-web-search:")
     {
-        let sse = build_tool_call_sse(query);
-        let _ = stream.write_all(&http_ok_response("text/event-stream", &sse));
-        return;
-    }
-
-    let (reply, usage_val) = build_chat_reply(call_num, last_role, last_text);
-    let chunk_one = json!({
-        "model": "mock-model",
-        "choices": [{ "index": 0, "delta": { "content": reply }, "finish_reason": null }]
-    });
-    let chunk_two = json!({
-        "model": "mock-model",
-        "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
-        "usage": usage_val
-    });
-    let sse = format!("data: {chunk_one}\n\ndata: {chunk_two}\n\ndata: [DONE]\n\n");
-    let _ = stream.write_all(&http_ok_response("text/event-stream", &sse));
+        let call =
+            ToolCall::from_parts("call_ws_1", "web_search", json!({"query": query})).unwrap();
+        InferenceResponse::tool_calls("mock-model", vec![call]).unwrap()
+    } else {
+        let (text, usage) = build_chat_reply(call_num, last.role(), last.content());
+        InferenceResponse::text("mock-model", text)
+            .unwrap()
+            .with_metrics(CallMetrics::new().with_usage(Some(usage)))
+    };
+    let _ = stream.write_all(&gateway_reply(&reply));
 }
 
-fn build_tool_call_sse(query: &str) -> String {
-    let args_json = json!({ "query": query }).to_string();
-    let chunk_one = json!({
-        "model": "mock-model",
-        "choices": [{
-            "index": 0,
-            "delta": {
-                "tool_calls": [{
-                    "index": 0,
-                    "id": "call_ws_1",
-                    "type": "function",
-                    "function": {
-                        "name": "web_search",
-                        "arguments": args_json
-                    }
-                }]
+pub(crate) fn gateway_reply(reply: &InferenceResponse) -> Vec<u8> {
+    let mut sse = String::new();
+    for (index, block) in reply.output()[0].blocks.iter().enumerate() {
+        let at = BlockIndex {
+            message: 0,
+            block: u32::try_from(index).unwrap(),
+        };
+        let event = match &block.kind {
+            BlockKind::Text { text, .. } => InferenceEvent::BlockDelta {
+                at,
+                piece: Delta::Text(text.clone()),
             },
-            "finish_reason": null
-        }]
-    });
-    let chunk_two = json!({
-        "model": "mock-model",
-        "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }]
-    });
-    format!("data: {chunk_one}\n\ndata: {chunk_two}\n\ndata: [DONE]\n\n")
+            BlockKind::Reasoning { text: Some(text) } => InferenceEvent::BlockDelta {
+                at,
+                piece: Delta::Reasoning(text.clone()),
+            },
+            BlockKind::ToolCall(call) => InferenceEvent::ArgumentDelta {
+                at,
+                fragment: call.arguments().to_json_string(),
+            },
+            _ => continue,
+        };
+        sse.push_str(&gateway_protocol::event(&event).unwrap());
+    }
+    sse.push_str(&gateway_protocol::response(reply).unwrap());
+    http_ok_response("text/event-stream", &sse)
 }
 
-fn build_chat_reply(call_num: usize, last_role: &str, last_text: &str) -> (String, Value) {
-    if last_role == "tool" {
+fn build_chat_reply(call_num: usize, last_role: Role, last_text: &str) -> (String, Usage) {
+    if last_role == Role::Tool {
         let tool_json = serde_json::from_str::<Value>(last_text).unwrap_or(Value::Null);
         let hit = &tool_json["results"][0];
         let text = format!(
@@ -349,12 +339,7 @@ fn build_chat_reply(call_num: usize, last_role: &str, last_text: &str) -> (Strin
             hit["url"].as_str().unwrap_or(""),
             hit["title"].as_str().unwrap_or("")
         );
-        let usage = json!({
-            "prompt_tokens": 120,
-            "completion_tokens": 30,
-            "total_tokens": 150
-        });
-        return (text, usage);
+        return (text, Usage::new(120, 30, 150));
     }
 
     if let Some(rest) = last_text.strip_prefix("usage:") {
@@ -365,24 +350,19 @@ fn build_chat_reply(call_num: usize, last_role: &str, last_text: &str) -> (Strin
             let completion_tokens = parts[2].parse::<u32>().unwrap_or(20);
             let reasoning_tokens = parts[3].parse::<u32>().unwrap_or(0);
             let tag = parts[4];
-            let mut usage = json!({
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens,
-            });
-            if cached_tokens > 0 {
-                usage["prompt_tokens_details"] = json!({ "cached_tokens": cached_tokens });
-            }
-            if reasoning_tokens > 0 {
-                usage["completion_tokens_details"] =
-                    json!({ "reasoning_tokens": reasoning_tokens });
-            }
+            let usage = Usage::new(
+                prompt_tokens,
+                completion_tokens,
+                prompt_tokens + completion_tokens,
+            )
+            .with_cached_tokens((cached_tokens > 0).then_some(cached_tokens))
+            .with_reasoning_tokens((reasoning_tokens > 0).then_some(reasoning_tokens));
             return (format!("llm-{call_num}:{tag}"), usage);
         }
     }
 
     (
         format!("llm-{call_num}:{last_text}"),
-        json!({ "prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120 }),
+        Usage::new(100, 20, 120),
     )
 }
