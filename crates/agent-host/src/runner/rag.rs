@@ -6,7 +6,8 @@ use runvil::PluginSet;
 use runvil::harness::PluginSource;
 use serde_json::{Value, json};
 
-/// The cache policy belongs to the attachment. It never enters a prompt or journal.
+/// Only the application authorizes startup downloads. Per-Host policy
+/// governs subsequent requests. Neither enters a prompt or journal.
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) struct Settings {
     directory: Option<PathBuf>,
@@ -37,6 +38,20 @@ impl Settings {
             directory,
             runtime,
             downloads,
+        }
+    }
+
+    pub(super) fn configure_startup(
+        &self,
+        document: &mut serde_json::Map<String, Value>,
+        startup: super::Startup,
+    ) {
+        if self.downloads
+            && startup == super::Startup::Live
+            && let Some(dir) = &self.directory
+            && dir.is_absolute()
+        {
+            document.insert("ragPrefetch".into(), json!(dir));
         }
     }
 
@@ -71,6 +86,31 @@ impl Settings {
             return None;
         }
         Some(self.value(offline))
+    }
+}
+
+#[test]
+fn prefetch_is_only_authorized_at_fresh_online_startup() {
+    use super::Startup;
+    let dir = std::env::temp_dir();
+    for (startup, downloads, allowed) in [
+        (Startup::Live, true, true),
+        (Startup::Live, false, false),
+        (Startup::Offline, false, false),
+        (Startup::Continuation, true, false),
+    ] {
+        let settings = Settings {
+            directory: Some(dir.clone()),
+            runtime: None,
+            downloads,
+        };
+        let mut document = serde_json::Map::new();
+        settings.configure_startup(&mut document, startup);
+        assert_eq!(
+            document.get("ragPrefetch").cloned(),
+            allowed.then(|| json!(dir))
+        );
+        assert_eq!(settings.value(true)["download_policy"], "cache_only");
     }
 }
 

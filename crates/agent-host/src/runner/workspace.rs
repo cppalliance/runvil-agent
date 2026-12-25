@@ -216,6 +216,10 @@ fn install(
             );
         }
     }
+    let rag = super::rag::Settings::for_process(live);
+    if load_builtins {
+        rag.configure_startup(&mut document, startup);
+    }
     let approved = Selection::new(files, load_builtins)
         .and_then(|s| s.install(document))
         .map_err(|errs| {
@@ -223,7 +227,6 @@ fn install(
                 .next()
                 .unwrap_or_else(|| error("installation failed"))
         })?;
-    let rag = super::rag::Settings::for_process(live);
     let host = Host::builder(Arc::new(PromptSet::new()))
         .with_plugins(approved.set.clone())
         .build_with_settings(|p| rag.for_plugin(p, false));

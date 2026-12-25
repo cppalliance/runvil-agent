@@ -35,7 +35,7 @@ runvil-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvi
 runvil-journal = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "75d9534f68d49ef60aff39f96272598e198ccfae" }
 runvil-keys = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "75d9534f68d49ef60aff39f96272598e198ccfae" }
 runvil-plugin-sdk = { git = "https://github.com/cppalliance/runvil-plugin-api", rev = "71ec7c01a1301587c0e1ae07197a781739fe290a", version = "0.14.0" }
-rag-plugin = { package = "plugin-rag", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-rag", rev = "678a09a5327e31215625460232cb4ef20318999c", default-features = false }
+rag-plugin = { package = "plugin-rag", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-rag", rev = "f582e3b831b4f9829740401a8f426afba53970f6", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11"
