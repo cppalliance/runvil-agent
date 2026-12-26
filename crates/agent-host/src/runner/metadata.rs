@@ -4,11 +4,10 @@
 use std::fmt::Write as _;
 
 use harness_client::{DEFAULT_BRAVE_BASE_URL, Dialect};
-use runvil::Error;
 use runvil::harness::RunModels;
-use runvil::model::ModelId;
 use runvil_client::{BaseUrl, Endpoint};
 use runvil_journal::StopCondition;
+use runvil_types::{Error, ModelId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};

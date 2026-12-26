@@ -8,8 +8,8 @@ use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::Path;
 
-use runvil::{Error, ErrorCode, ErrorFact, SourceLoc};
 use runvil_journal::JournalError;
+use runvil_types::{Error, ErrorCode, ErrorFact};
 use serde_json::{Map, Value, json};
 
 use self::hints::Stage;
@@ -121,7 +121,7 @@ impl Diagnostic {
         &self.inner.message
     }
 
-    /// Model-facing error prose preserved from `runvil::Error::prose`.
+    /// Model-facing error prose preserved from `runvil_types::Error::prose`.
     #[must_use]
     pub fn prose(&self) -> &str {
         &self.inner.prose
@@ -469,7 +469,7 @@ fn span_label(error: &Error, missing_include: bool, is_json_syntax: bool) -> Opt
 }
 
 fn build_source_span(
-    at: &SourceLoc,
+    at: &runvil_types::SourceSpan,
     inline_snippet: Option<String>,
     label: Option<String>,
 ) -> SourceSpan {

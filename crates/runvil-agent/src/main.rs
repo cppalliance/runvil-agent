@@ -22,7 +22,7 @@ use std::process::ExitCode;
 use agent_host::{
     HostError, HostFailure, PluginOptions, Redactor, RunOutcome, RunRequest, SharedRuntime,
 };
-use runvil::ErrorCode;
+use runvil_types::ErrorCode;
 
 use crate::cli::ParseOutcome;
 use crate::diagnostics::{Diagnostic, ErrorFormat, ExitKind};
@@ -232,7 +232,7 @@ async fn run_once(runtime: &SharedRuntime, request: RunRequest) -> Result<RunOut
         .start(request.plugins.clone(), request.model.clone(), startup)
         .await
         .map_err(|error| {
-            let kind = if error.code == runvil::ErrorCode::PluginLoadFailed {
+            let kind = if error.code == ErrorCode::PluginLoadFailed {
                 HostError::Plugin {
                     error: Box::new(error),
                     notes: vec![],

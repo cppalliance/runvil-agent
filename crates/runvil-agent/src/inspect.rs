@@ -324,9 +324,9 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::path::PathBuf;
 
-    use runvil::Timestamp;
     use runvil::harness::{Record, RecordKind};
     use runvil_journal::{Launch, RunStatus};
+    use runvil_types::Timestamp;
     use serde_json::{Value, json};
     use tempfile::TempDir;
 

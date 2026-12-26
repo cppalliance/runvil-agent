@@ -2,9 +2,7 @@
 
 use std::io;
 
-use runvil_client::ErrorCode;
-
-use crate::Error;
+use runvil_types::{Error, ErrorCode};
 
 pub(crate) fn io_error(operation: &'static str) -> impl FnOnce(io::Error) -> Error {
     move |err| {

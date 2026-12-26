@@ -5,8 +5,8 @@ use std::io::{self, Read};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
-use runvil::{Error, ErrorCode, ErrorFact, Prompt, SourceLoc};
-use runvil_client::{make_failure_error, with_fact};
+use runvil::Prompt;
+use runvil_types::{Error, ErrorCode, ErrorFact, SourceSpan, make_failure_error, with_fact};
 use serde_json::{Map, Value};
 
 use crate::discovery::read_utf8_file;
@@ -132,7 +132,7 @@ fn parse_json_object(raw: &str, source_name: &str) -> Result<Value, Error> {
             ErrorCode::InvalidValue,
             format!("invalid JSON in {source_name}: {error}"),
         );
-        err.at = SourceLoc::new(
+        err.at = SourceSpan::new(
             source_name,
             line_nz,
             col_nz,

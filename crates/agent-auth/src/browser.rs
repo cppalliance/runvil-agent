@@ -3,9 +3,9 @@
 use std::io::{self, BufRead as _, Write as _};
 use std::process::{Command, Stdio};
 
+use runvil_types::Error;
 use url::Url;
 
-use crate::Error;
 use crate::error::io_error;
 
 /// Opens a validated `http` or `https` URL in the user's default system browser.

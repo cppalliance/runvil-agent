@@ -439,7 +439,7 @@ pub(super) fn format_preview(text: &str, max_chars: usize) -> String {
         return String::new();
     }
     let truncated = text.chars().nth(max_chars).is_some();
-    let mut out = runvil_client::escape_controls(text, max_chars);
+    let mut out = runvil_types::escape_controls(text, max_chars);
     if truncated {
         out.push_str("...");
     }

@@ -22,13 +22,13 @@ use std::time::Duration;
 use runvil::harness::{RunId, RunRecorder};
 use runvil::plugin::{Pack, PackInfo, ToolContext};
 use runvil::vfs::{RealBackend, VfsRef};
-use runvil::{
-    BoxFuture, Error, ErrorCode, ErrorFact, Harness, HelpScope, Host, Prompt, RunControl,
-    RunReport, RunSetup, ToolInfo, ToolOutput,
-};
-use runvil_client::{make_failure_error, with_fact};
+use runvil::{Harness, HelpScope, Host, Prompt, RunControl, RunReport, RunSetup};
 use runvil_journal::{
     BreakpointHit, Journal, JournalError, Launch, RecordObserver, Session, TokenTotals,
+};
+use runvil_types::{
+    BoxFuture, Error, ErrorCode, ErrorFact, ToolDescriptor, ToolOutput, make_failure_error,
+    with_fact,
 };
 use serde_json::Value;
 
@@ -202,7 +202,7 @@ pub enum RunOutcome {
     },
 }
 
-/// Categorized failure produced by [`execute`], preserving [`runvil::Error`]
+/// Categorized failure produced by [`execute`], preserving [`runvil_types::Error`]
 /// and its model-facing `Error::prose` text.
 #[derive(Debug)]
 pub enum HostError {
@@ -328,7 +328,7 @@ impl HostFailure {
         self.0.offline
     }
 
-    /// Returns the underlying [`runvil::Error`] (including model-facing
+    /// Returns the underlying [`runvil_types::Error`] (including model-facing
     /// `error.prose`) when this failure originated from a Runvil error.
     #[must_use]
     pub fn error(&self) -> Option<&Error> {
@@ -422,7 +422,7 @@ const CLI_DOC_PACK: PackInfo = PackInfo::new("runvil/cli")
 struct CliDocPack;
 
 impl Pack for CliDocPack {
-    fn tools(&self) -> Vec<ToolInfo> {
+    fn tools(&self) -> Vec<ToolDescriptor> {
         Vec::new()
     }
 

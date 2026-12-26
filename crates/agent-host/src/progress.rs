@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use runvil::event::Event;
 use runvil::harness::{Record, RecordKind, RunId, RunMeta, RunRecorder, StopAt};
-use runvil::{BoxFuture, Error};
 use runvil_journal::RecordObserver;
+use runvil_types::{BoxFuture, Error};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{Notify, watch};

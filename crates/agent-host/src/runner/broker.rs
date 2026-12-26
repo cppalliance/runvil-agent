@@ -9,11 +9,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use harness_client::{DEFAULT_BRAVE_BASE_URL, RateLimit, WebSearchResource};
-use runvil::harness::{InferenceBroker, OfflineBroker};
-use runvil::model::{ModelId, ModelRole};
-use runvil::{Error, ErrorCode, ErrorFact};
-use runvil_client::{Broker, BrokerConfig, BrokerPool, Endpoint, SecretString, with_fact};
+use runvil_client::{Broker, BrokerConfig, BrokerPool, Endpoint};
 use runvil_journal::JournalError;
+use runvil_types::{
+    Error, ErrorCode, ErrorFact, InferenceBroker, ModelId, ModelRole, OfflineInferenceBroker,
+    SecretString, with_fact,
+};
 
 use super::live::CredentialPolicy;
 use super::metadata::{EndpointId, Routes, Target, conflict};
@@ -127,7 +128,7 @@ const MODEL_MAX_RESPONSE_BYTES: NonZeroU64 = {
 /// Model routing, role bindings, and web-search configuration supplied by the caller.
 #[derive(Clone, Default, PartialEq)]
 pub struct ModelOptions {
-    /// Run with [`OfflineBroker`] (zero model calls).
+    /// Run with [`OfflineInferenceBroker`] (zero model calls).
     pub offline: bool,
     /// Explicit `--model` override (`<endpoint>/<model>`).
     pub model: Option<String>,
@@ -189,7 +190,7 @@ pub(super) fn resolve_broker(
     let cli_roles = parse_role_entries(&options.role_models)?;
     if options.offline {
         return Ok(BrokerResolution {
-            broker: Arc::new(OfflineBroker),
+            broker: Arc::new(OfflineInferenceBroker),
             routes: Routes::Offline,
             web_search: None,
         });
@@ -505,7 +506,7 @@ pub(super) fn non_empty_env(name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use runvil_client::InferenceRequest;
+    use runvil_types::InferenceRequest;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 

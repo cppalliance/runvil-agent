@@ -7,13 +7,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use harness_client::{RateLimit, TokioTimer, WebSearchResource};
-use runvil::harness::{HostResources, InferenceBroker, LiveServices, RunModels, RunRecorder};
-use runvil::model::ModelId;
+use runvil::RunSetup;
+use runvil::harness::{HostResources, LiveServices, RunModels, RunRecorder};
 use runvil::vfs::{AcquireContext, ExecId, RealBackend, Vfs, VfsAccess, VfsError, VfsRef};
-use runvil::{BoxFuture, Error, ErrorCode, ErrorFact, RunSetup, ToolId};
-use runvil_client::with_fact;
 use runvil_journal::Session;
 use runvil_keys::KeyStore;
+use runvil_types::{
+    BoxFuture, Error, ErrorCode, ErrorFact, InferenceBroker, ModelId, ToolId, with_fact,
+};
 use tokio::sync::OnceCell;
 
 use self::continuation::Continuation;
@@ -356,7 +357,7 @@ impl Services {
 }
 
 impl LiveServices for Services {
-    fn prepare_render(&self, packs: &[runvil::packs::PackId]) -> Result<(), Error> {
+    fn prepare_render(&self, packs: &[runvil_types::PackId]) -> Result<(), Error> {
         self.continuation.check(packs)
     }
 
@@ -457,7 +458,7 @@ pub(super) fn vfs(env: &ExecEnv) -> Result<VfsRef, Error> {
 mod tests {
     use std::fs;
 
-    use runvil::model::ModelCatalog;
+    use runvil_types::ModelCatalog;
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -723,7 +724,7 @@ mod tests {
         let config =
             runvil_client::BrokerConfig::new(store.endpoints_with_env(true, |_| None).unwrap())
                 .with_model("local-test/one")
-                .with_role(runvil::model::ModelRole::Fast, "local-test/two");
+                .with_role(runvil_types::ModelRole::Fast, "local-test/two");
         let broker = runvil_client::Broker::new(config).unwrap();
         let targets = broker
             .routes()

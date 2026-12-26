@@ -4,9 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use runvil::harness::{Record, RecordKind, make_recorder_error};
-use runvil::packs::PackId;
-use runvil::{Error, ErrorCode, ErrorFact, ToolId};
-use runvil_client::with_fact;
+use runvil_types::{Error, ErrorCode, ErrorFact, PackId, ToolId, with_fact};
 use serde::Deserialize;
 use serde_json::Value;
 

@@ -1,11 +1,12 @@
 //! Application installation and immutable workspace views.
 use super::{
-    AgentPromptFinder, Approved, DiscoveredPlugins, Error, Host, ModelOptions, PluginOptions,
+    AgentPromptFinder, Approved, DiscoveredPlugins, Host, ModelOptions, PluginOptions,
     PluginSearchConfig, PromptDiscovery, Redactor, RunRequest, Selection, SharedRuntime, broker,
     default_user_plugin_dir, discover_plugins, sys,
 };
 use runvil::harness::PromptSet;
 use runvil::vfs::{Op, Policy, RealBackend, Verdict, VfsPath, VfsRef, Writability};
+use runvil_types::{BoxFuture, Error, SecretString, ToolId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -189,7 +190,7 @@ fn install(
             .map(|e| {
                 (
                     e.id().to_owned(),
-                    json!({"base_url":e.base_url().url(),"key":e.key().map(runvil_client::SecretString::expose_secret)}),
+                    json!({"base_url":e.base_url().url(),"key":e.key().map(SecretString::expose_secret)}),
                 )
             })
             .collect();
@@ -686,10 +687,7 @@ pub(super) fn grants(origin: &Origin) -> Value {
 
 pub(super) struct Offline;
 impl runvil::harness::LiveServices for Offline {
-    fn prepare_tool<'a>(
-        &'a self,
-        tool: &'a runvil::ToolId,
-    ) -> runvil::BoxFuture<'a, Result<(), Error>> {
+    fn prepare_tool<'a>(&'a self, tool: &'a ToolId) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
             if tool.pack().to_string() == "mcp" || tool.to_string() == "web/search" {
                 return Err(Error::unavailable());

@@ -20,6 +20,7 @@ runvil-client.workspace = true
 runvil-journal.workspace = true
 runvil-keys.workspace = true
 runvil-plugin-sdk.workspace = true
+runvil-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

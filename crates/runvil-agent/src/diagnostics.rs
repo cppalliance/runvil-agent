@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use agent_host::Redactor;
 pub(crate) use agent_host::{Diagnostic, ExitKind};
 use clap::ValueEnum;
-use runvil::ErrorCode;
+use runvil_types::ErrorCode;
 
 use crate::cli::CliError;
 
@@ -48,7 +48,7 @@ mod tests {
     use std::num::NonZeroU32;
 
     use agent_host::{HostError, HostFailure, SourceSpan};
-    use runvil::{Error, ErrorFact, SourceLoc};
+    use runvil_types::{Error, ErrorFact};
     use serde_json::{Value, json};
 
     use super::*;
@@ -139,7 +139,10 @@ mod tests {
         error
             .facts
             .insert(ErrorFact::Name, Value::from("worker.md"));
-        error.at = Some(SourceLoc::line("main.md", NonZeroU32::new(7).unwrap()));
+        error.at = Some(runvil_types::SourceSpan::line(
+            "main.md",
+            NonZeroU32::new(7).unwrap(),
+        ));
 
         let failure = HostFailure::new(
             HostError::Parse {

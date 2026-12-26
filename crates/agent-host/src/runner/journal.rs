@@ -4,9 +4,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use runvil::harness::{RunId, RunModels};
-use runvil::{Error, ErrorCode, ErrorFact};
-use runvil_client::{make_failure_error, with_fact};
 use runvil_journal::{ForkPoint, Journal, JournalError, Launch, Session, StopCondition};
+use runvil_types::{Error, ErrorCode, ErrorFact, make_failure_error, with_fact};
 use serde_json::Value;
 
 use crate::discovery::ensure_parent_dir;

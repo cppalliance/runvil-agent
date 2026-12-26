@@ -5,11 +5,11 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use agent_host::Redactor;
-use runvil::Timestamp;
 use runvil::harness::{Record, RecordKind, RunId};
 use runvil_journal::{
     MaterializedFiles, RunInfo, RunUsageReport, SectionSpan, SectionUsage, TokenTotals,
 };
+use runvil_types::Timestamp;
 use serde_json::{Map, Value, json};
 
 use super::{InspectView, table};

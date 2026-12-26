@@ -1,6 +1,6 @@
 //! Fix-hint and diagnostic code classification for CLI, MCP, and Runvil errors.
 
-use runvil::{Error, ErrorCode, ErrorFact};
+use runvil_types::{Error, ErrorCode, ErrorFact};
 use serde_json::Value;
 
 use crate::diagnostics::ExitKind;

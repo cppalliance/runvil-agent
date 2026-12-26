@@ -5,11 +5,12 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use reqwest::Client;
-use runvil_client::{BaseUrl, DirectClient, Endpoint, ErrorCode, ModelInfo, SecretString};
+use runvil_client::{BaseUrl, DirectClient, Endpoint};
 use runvil_keys::{ProbeKind, ProviderEntry, ProviderKind, validate_http_base, validate_secret};
+use runvil_types::{Error, ErrorCode, ModelDescriptor, SecretString};
 use serde::Serialize;
 
-use crate::{CredentialStore, Error};
+use crate::CredentialStore;
 
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_MODELS_BYTES: NonZeroU64 = {
@@ -240,7 +241,7 @@ async fn fetch_provider_models(
     }
 }
 
-fn to_discovered(info: ModelInfo) -> DiscoveredModel {
+fn to_discovered(info: ModelDescriptor) -> DiscoveredModel {
     let provider_id = info.id().server();
     let model_id = info.id().name().to_owned();
     let slug = format!("{provider_id}/{model_id}");
@@ -259,7 +260,7 @@ fn to_discovered(info: ModelInfo) -> DiscoveredModel {
 
 fn outcome_from_models_result(
     display_name: &str,
-    res: Result<Vec<ModelInfo>, Error>,
+    res: Result<Vec<ModelDescriptor>, Error>,
 ) -> VerifyOutcome {
     match res {
         Ok(list) => VerifyOutcome::Valid {

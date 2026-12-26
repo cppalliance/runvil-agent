@@ -6,14 +6,13 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use reqwest::Client;
-use runvil_client::ErrorCode;
 use runvil_keys::validate_secret;
+use runvil_types::{Error, ErrorCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 use url::Url;
 
-use crate::Error;
 use crate::random::fill_random;
 
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);

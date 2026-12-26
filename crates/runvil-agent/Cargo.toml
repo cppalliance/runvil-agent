@@ -22,6 +22,7 @@ clap.workspace = true
 runvil.workspace = true
 runvil-client.workspace = true
 runvil-journal.workspace = true
+runvil-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -10,7 +10,7 @@ use agent_auth::{
     login_openrouter_pkce, read_secret_line, run_console, verify_credential,
 };
 use agent_host::{HostFailure, Redactor};
-use runvil::{Error, ErrorCode, ErrorFact};
+use runvil_types::{Error, ErrorCode, ErrorFact};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -637,7 +637,9 @@ fn run_models_role(args: &ModelsRoleArgs) -> Result<Option<String>, (Diagnostic,
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, ExitKind, map_auth_error};
+    use runvil_types::Error;
+
+    use super::{ExitKind, map_auth_error};
 
     #[test]
     fn canceled_login_reports_cancellation() {

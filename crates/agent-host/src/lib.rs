@@ -6,7 +6,7 @@
 //! - Depends on zero workspace crates and never imports `clap` or CLI output
 //!   presentation modules.
 //! - Every engine, prompt, plugin, argument, trace, and client failure retains
-//!   its [`runvil::Error`] and model-facing `Error::prose` text.
+//!   its [`runvil_types::Error`] and model-facing `Error::prose` text.
 
 mod args;
 mod diagnostics;

@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use runvil::{Error, ErrorCode, ErrorFact};
-use runvil_client::{make_failure_error, with_fact};
+use runvil_types::{Error, ErrorCode, ErrorFact, make_failure_error, with_fact};
 
 use crate::discovery::ensure_parent_dir;
 

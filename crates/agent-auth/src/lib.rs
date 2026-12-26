@@ -18,8 +18,8 @@ mod server;
 mod verify;
 
 pub use runvil_keys::{
-    CredentialSource, CredentialStatus, CustomDialect, Error, KeyStore as CredentialStore,
-    ProviderEntry, StorageKind, VALID_ROLES, catalog, find_provider,
+    CredentialSource, CredentialStatus, CustomDialect, KeyStore as CredentialStore, ProviderEntry,
+    StorageKind, VALID_ROLES, catalog, find_provider,
 };
 
 pub use crate::browser::read_secret_line;

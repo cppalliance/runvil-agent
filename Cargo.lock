@@ -30,6 +30,7 @@ dependencies = [
  "rpassword",
  "runvil-client",
  "runvil-keys",
+ "runvil-types",
  "serde",
  "serde_json",
  "sha2",
@@ -54,6 +55,7 @@ dependencies = [
  "runvil-journal",
  "runvil-keys",
  "runvil-plugin-sdk",
+ "runvil-types",
  "serde",
  "serde_json",
  "sha2",
@@ -1235,10 +1237,11 @@ dependencies = [
 [[package]]
 name = "harness-client"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=e3861dd8c62fe2b45635fbd386c1335609751315#e3861dd8c62fe2b45635fbd386c1335609751315"
+source = "git+https://github.com/cppalliance/runvil-core?rev=1da960f4b2eccad0a282aa90871aabfa7a456449#1da960f4b2eccad0a282aa90871aabfa7a456449"
 dependencies = [
  "runvil",
  "runvil-client",
+ "runvil-types",
  "serde_json",
  "tokio",
 ]
@@ -1246,18 +1249,19 @@ dependencies = [
 [[package]]
 name = "harness-plugin-loader"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=e3861dd8c62fe2b45635fbd386c1335609751315#e3861dd8c62fe2b45635fbd386c1335609751315"
+source = "git+https://github.com/cppalliance/runvil-core?rev=1da960f4b2eccad0a282aa90871aabfa7a456449#1da960f4b2eccad0a282aa90871aabfa7a456449"
 dependencies = [
  "libloading 0.8.9",
  "runvil-plugin",
  "runvil-plugin-sys",
+ "runvil-types",
  "serde_json",
 ]
 
 [[package]]
 name = "harness-runner"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=e3861dd8c62fe2b45635fbd386c1335609751315#e3861dd8c62fe2b45635fbd386c1335609751315"
+source = "git+https://github.com/cppalliance/runvil-core?rev=1da960f4b2eccad0a282aa90871aabfa7a456449#1da960f4b2eccad0a282aa90871aabfa7a456449"
 dependencies = [
  "futures-util",
  "harness-plugin-loader",
@@ -2335,7 +2339,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 [[package]]
 name = "plugin-lexical"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=e3861dd8c62fe2b45635fbd386c1335609751315#e3861dd8c62fe2b45635fbd386c1335609751315"
+source = "git+https://github.com/cppalliance/runvil-core?rev=1da960f4b2eccad0a282aa90871aabfa7a456449#1da960f4b2eccad0a282aa90871aabfa7a456449"
 dependencies = [
  "runvil-plugin-sdk",
 ]
@@ -2398,7 +2402,7 @@ dependencies = [
 [[package]]
 name = "plugin-web"
 version = "0.1.0"
-source = "git+https://github.com/cppalliance/runvil-plugin-web?rev=6cd3e91a94f4aa619502ec5e825e18a4b4682d4f#6cd3e91a94f4aa619502ec5e825e18a4b4682d4f"
+source = "git+https://github.com/cppalliance/runvil-plugin-web?rev=9b50ba4e276f4d3b3b12604af539db7ed749a3e8#9b50ba4e276f4d3b3b12604af539db7ed749a3e8"
 dependencies = [
  "encoding_rs",
  "htmd",
@@ -2869,12 +2873,13 @@ dependencies = [
 [[package]]
 name = "runvil"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=e3861dd8c62fe2b45635fbd386c1335609751315#e3861dd8c62fe2b45635fbd386c1335609751315"
+source = "git+https://github.com/cppalliance/runvil-core?rev=1da960f4b2eccad0a282aa90871aabfa7a456449#1da960f4b2eccad0a282aa90871aabfa7a456449"
 dependencies = [
  "harness-plugin-loader",
  "harness-runner",
  "runvil-engine",
  "runvil-plugin",
+ "runvil-types",
 ]
 
 [[package]]
@@ -2890,6 +2895,7 @@ dependencies = [
  "runvil",
  "runvil-client",
  "runvil-journal",
+ "runvil-types",
  "serde",
  "serde_json",
  "tempfile",
@@ -2900,7 +2906,7 @@ dependencies = [
 [[package]]
 name = "runvil-client"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=e3861dd8c62fe2b45635fbd386c1335609751315#e3861dd8c62fe2b45635fbd386c1335609751315"
+source = "git+https://github.com/cppalliance/runvil-core?rev=1da960f4b2eccad0a282aa90871aabfa7a456449#1da960f4b2eccad0a282aa90871aabfa7a456449"
 dependencies = [
  "bytes",
  "httpdate",
@@ -2917,7 +2923,7 @@ dependencies = [
 [[package]]
 name = "runvil-engine"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=e3861dd8c62fe2b45635fbd386c1335609751315#e3861dd8c62fe2b45635fbd386c1335609751315"
+source = "git+https://github.com/cppalliance/runvil-core?rev=1da960f4b2eccad0a282aa90871aabfa7a456449#1da960f4b2eccad0a282aa90871aabfa7a456449"
 dependencies = [
  "runvil-engine-types",
  "runvil-lua",
@@ -2931,7 +2937,7 @@ dependencies = [
 [[package]]
 name = "runvil-engine-types"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=e3861dd8c62fe2b45635fbd386c1335609751315#e3861dd8c62fe2b45635fbd386c1335609751315"
+source = "git+https://github.com/cppalliance/runvil-core?rev=1da960f4b2eccad0a282aa90871aabfa7a456449#1da960f4b2eccad0a282aa90871aabfa7a456449"
 dependencies = [
  "runvil-types",
  "serde",
@@ -2942,7 +2948,7 @@ dependencies = [
 [[package]]
 name = "runvil-journal"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=e3861dd8c62fe2b45635fbd386c1335609751315#e3861dd8c62fe2b45635fbd386c1335609751315"
+source = "git+https://github.com/cppalliance/runvil-core?rev=1da960f4b2eccad0a282aa90871aabfa7a456449#1da960f4b2eccad0a282aa90871aabfa7a456449"
 dependencies = [
  "runvil",
  "runvil-types",
@@ -2956,7 +2962,7 @@ dependencies = [
 [[package]]
 name = "runvil-keys"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=e3861dd8c62fe2b45635fbd386c1335609751315#e3861dd8c62fe2b45635fbd386c1335609751315"
+source = "git+https://github.com/cppalliance/runvil-core?rev=1da960f4b2eccad0a282aa90871aabfa7a456449#1da960f4b2eccad0a282aa90871aabfa7a456449"
 dependencies = [
  "apple-native-keyring-store",
  "aws-lc-rs",
@@ -2976,7 +2982,7 @@ dependencies = [
 [[package]]
 name = "runvil-lua"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=e3861dd8c62fe2b45635fbd386c1335609751315#e3861dd8c62fe2b45635fbd386c1335609751315"
+source = "git+https://github.com/cppalliance/runvil-core?rev=1da960f4b2eccad0a282aa90871aabfa7a456449#1da960f4b2eccad0a282aa90871aabfa7a456449"
 dependencies = [
  "mlua",
  "runvil-engine-types",
@@ -2990,7 +2996,7 @@ dependencies = [
 [[package]]
 name = "runvil-markdown"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=e3861dd8c62fe2b45635fbd386c1335609751315#e3861dd8c62fe2b45635fbd386c1335609751315"
+source = "git+https://github.com/cppalliance/runvil-core?rev=1da960f4b2eccad0a282aa90871aabfa7a456449#1da960f4b2eccad0a282aa90871aabfa7a456449"
 dependencies = [
  "pulldown-cmark",
  "serde",
@@ -3001,10 +3007,11 @@ dependencies = [
 [[package]]
 name = "runvil-plugin"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=e3861dd8c62fe2b45635fbd386c1335609751315#e3861dd8c62fe2b45635fbd386c1335609751315"
+source = "git+https://github.com/cppalliance/runvil-core?rev=1da960f4b2eccad0a282aa90871aabfa7a456449#1da960f4b2eccad0a282aa90871aabfa7a456449"
 dependencies = [
  "runvil-engine-types",
  "runvil-lua",
+ "runvil-types",
  "runvil-vfs",
  "serde_json",
 ]
@@ -3027,11 +3034,12 @@ source = "git+https://github.com/cppalliance/runvil-plugin-api?rev=71ec7c01a1301
 [[package]]
 name = "runvil-prompt"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=e3861dd8c62fe2b45635fbd386c1335609751315#e3861dd8c62fe2b45635fbd386c1335609751315"
+source = "git+https://github.com/cppalliance/runvil-core?rev=1da960f4b2eccad0a282aa90871aabfa7a456449#1da960f4b2eccad0a282aa90871aabfa7a456449"
 dependencies = [
  "pulldown-cmark",
  "runvil-engine-types",
  "runvil-lua",
+ "runvil-types",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -3040,7 +3048,7 @@ dependencies = [
 [[package]]
 name = "runvil-providers"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=e3861dd8c62fe2b45635fbd386c1335609751315#e3861dd8c62fe2b45635fbd386c1335609751315"
+source = "git+https://github.com/cppalliance/runvil-core?rev=1da960f4b2eccad0a282aa90871aabfa7a456449#1da960f4b2eccad0a282aa90871aabfa7a456449"
 dependencies = [
  "percent-encoding",
  "runvil-types",
@@ -3053,7 +3061,7 @@ dependencies = [
 [[package]]
 name = "runvil-runtime"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=e3861dd8c62fe2b45635fbd386c1335609751315#e3861dd8c62fe2b45635fbd386c1335609751315"
+source = "git+https://github.com/cppalliance/runvil-core?rev=1da960f4b2eccad0a282aa90871aabfa7a456449#1da960f4b2eccad0a282aa90871aabfa7a456449"
 dependencies = [
  "mlua",
  "regex",
@@ -3071,7 +3079,7 @@ dependencies = [
 [[package]]
 name = "runvil-types"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=e3861dd8c62fe2b45635fbd386c1335609751315#e3861dd8c62fe2b45635fbd386c1335609751315"
+source = "git+https://github.com/cppalliance/runvil-core?rev=1da960f4b2eccad0a282aa90871aabfa7a456449#1da960f4b2eccad0a282aa90871aabfa7a456449"
 dependencies = [
  "serde",
  "serde_json",
@@ -3080,7 +3088,7 @@ dependencies = [
 [[package]]
 name = "runvil-vfs"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=e3861dd8c62fe2b45635fbd386c1335609751315#e3861dd8c62fe2b45635fbd386c1335609751315"
+source = "git+https://github.com/cppalliance/runvil-core?rev=1da960f4b2eccad0a282aa90871aabfa7a456449#1da960f4b2eccad0a282aa90871aabfa7a456449"
 
 [[package]]
 name = "rusqlite"

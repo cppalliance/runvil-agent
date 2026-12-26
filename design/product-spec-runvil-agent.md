@@ -38,8 +38,8 @@ Fresh runs take a Runvil `.md` file and optional inline text or JSON from a file
 |---|---|---|
 | Prompt discovery and multi-file includes | `runvil::Host::builder(PromptSet)` | Loads the entry prompt plus every file and directory passed via `--include-dir` so `prompts:` references resolve |
 | Plugin loading and capability reporting | `HostBuilder::with_*`, `PluginReport`, `HostResources` | Loads C-ABI library plugins from `--plugins-dir` or `--plugin` and binds the Brave resource via `provide_web_search` |
-| Offline syntax and compile check (`--check`) | `Host::parse(name)` | Parses the entry prompt and every reachable prompt in its `prompts:` list, returning `runvil::Error` with `SourceLoc` before starting a run |
-| Live inference and timers | `InferenceBroker`, `TokioTimer` | `RunSetup` takes endpoint and model identities and roles from the broker. Fresh `--offline` runs use `OfflineBroker`. |
+| Offline syntax and compile check (`--check`) | `Host::parse(name)` | Parses the entry prompt and every reachable prompt in its `prompts:` list, returning `runvil_types::Error` with `SourceSpan` before starting a run |
+| Live inference and timers | `InferenceBroker`, `TokioTimer` | `RunSetup` takes endpoint and model identities and roles from the broker. Fresh `--offline` runs use `OfflineInferenceBroker`. |
 | Execution and lifecycle control | `Harness::new`, `RunSetup`, `RunControl`, `RunLimits` | Wires arguments, workspace filesystem root, model override, turn/tool caps, and `SIGINT`/`SIGTERM` cancellation |
 | Structured event and effect tracing | Custom `runvil::harness::RunRecorder` | Streams every effect, tool result, model round, stop note, and final outcome into redacted JSONL |
 
@@ -94,7 +94,7 @@ Table 2 covers the main run options. See the [CLI reference](../docs/cli.md) for
 | `--plugins-dir <DIR>` | Repeatable path | Loads all Runvil C-ABI library plugins found in `<DIR>` |
 | `--plugin <PATH>` | Repeatable path | Loads one specific C-ABI plugin binary (preferred for locked-down Django production allowlists) |
 | `--check` | Boolean flag | Runs offline parse, include resolution, plugin declaration check, and Lua compile check, then exits |
-| `--offline` | Boolean flag | Runs the prompt with `OfflineBroker` (useful for pure-Lua prompts and unit tests that make zero LLM calls) |
+| `--offline` | Boolean flag | Runs the prompt with `OfflineInferenceBroker` (useful for pure-Lua prompts and unit tests that make zero LLM calls) |
 | `--trace [PATH]` | Optional path (default `stderr` when flag set without path) | Records every Engine event, effect, answer, and stop note in redacted JSONL |
 | `--workdir <DIR>` | Optional path | Directory exposed as the run's filesystem sandbox when a prompt uses file tools (defaults to isolated memory filesystem when omitted) |
 | `--model <NAME>` | Optional `endpoint/model` | Overrides `RUNVIL_MODEL` and the saved default |
@@ -173,9 +173,9 @@ Running `runvil-agent <PROMPT_FILE> --check` executes the complete static valida
 
 Standard compiler errors often tell a caller *what* failed without explaining *how* Runvil expects the construct to be written. Because coding agents will run `runvil-agent` repeatedly in an automated loop while authoring Runvil prompts, every error emitted by `runvil-agent` must follow a five-part diagnostic contract:
 
-1. **Error code:** Stable machine-readable identifier (mapped directly from `runvil::ErrorCode` or CLI/plugin codes such as `cli.invalid_json`, `plugin.load_failed`).
-2. **Source location:** Exact file path, line number, and column from `runvil::SourceLoc`, plus the offending source line with a caret underline whenever a file location exists.
-3. **What went wrong:** Plain-English explanation of the failure from `runvil::Error` and `ErrorFact`.
+1. **Error code:** Stable machine-readable identifier (mapped directly from `runvil_types::ErrorCode` or CLI/plugin codes such as `cli.invalid_json`, `plugin.load_failed`).
+2. **Source location:** Exact file path, line number, and column from `runvil_types::SourceSpan`, plus the offending source line with a caret underline whenever a file location exists.
+3. **What went wrong:** Plain-English explanation of the failure from `runvil_types::Error` and `ErrorFact`.
 4. **How to fix it (`fix:`):** Concrete, copy-ready remediation instructions naming the exact Runvil syntax, front-matter key, include flag, or Lua API shape required.
 5. **Context / command hint (when relevant):** For missing includes or plugins, suggest the exact `--include-dir` or `--plugin` flag needed.
 
@@ -262,7 +262,7 @@ To avoid the failure mode of `runvil.org`'s oversized 4 MB documentation, the Ru
 
 1. **Milestone 1 - Core CLI Skeleton & `--check` Mode:** Create the `runvil-agent` repository (matching `rust-rulebook.md` conventions), wire `Host::builder(PromptSet)`, `--include-dir`, `--input` / `--input-file`, `-o` / `stdout`, `--offline`, `--check`, and exit codes `0`-`5` with unit and CLI integration tests.
 2. **Milestone 2 - Direct execution, Plugins, and redacted `--trace`:** Integrate `InferenceBroker`, `TokioTimer`, `provide_web_search`, `--plugins-dir` and `--plugin` loading with `PluginReport` checks, streaming JSONL `RunRecorder` with secret redaction, `--timeout`, and graceful `SIGINT`/`SIGTERM` cancellation.
-3. **Milestone 3 - Agent-Drivable Diagnostics & `diligence` End-to-End Validation:** Add curated `fix:` guidance across all `runvil::ErrorCode` and CLI failure paths, implement `--error-format json`, pair with the compact Runvil Rulebook, and validate end-to-end by having a coding agent translate and run a real multi-step prompt (`diligence`) through `runvil-agent` into markdown output.
+3. **Milestone 3 - Agent-Drivable Diagnostics & `diligence` End-to-End Validation:** Add curated `fix:` guidance across all `runvil_types::ErrorCode` and CLI failure paths, implement `--error-format json`, pair with the compact Runvil Rulebook, and validate end-to-end by having a coding agent translate and run a real multi-step prompt (`diligence`) through `runvil-agent` into markdown output.
 4. **Milestone 4 - Django Production Hardening:** Verify `stdin` JSON piping, explicit `--plugin` allowlists, memory-filesystem isolation, timeout/signal cleanup, and trace collection under concurrent Django worker runs for `Agora`, `Paperweight`, and `The Herald`.
 
 ### 8.3 Acceptance Criteria

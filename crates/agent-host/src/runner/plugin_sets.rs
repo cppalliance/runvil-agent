@@ -9,8 +9,8 @@ use runvil::harness::{
     Plugin, PluginInfo, PluginReport, PluginSource, PromptSet, load_plugin, load_plugin_file,
 };
 use runvil::plugin::Pack;
-use runvil::{Error, ErrorCode, ErrorFact, Host, PluginSet};
-use runvil_client::{make_failure_error, with_fact};
+use runvil::{Host, PluginSet};
+use runvil_types::{Error, ErrorCode, ErrorFact, make_failure_error, with_fact};
 use serde_json::{Value, json};
 
 use super::{CLI_DOC_PACK, CliDocPack, SharedRuntime};
@@ -250,7 +250,7 @@ impl PluginSets {
             let mut builder = PluginSet::builder();
             if docs {
                 builder = builder.with_rust_plugin(|registry| {
-                    registry.insert(CLI_DOC_PACK, |_: &runvil::packs::PackId| {
+                    registry.insert(CLI_DOC_PACK, |_: &runvil_types::PackId| {
                         Ok(Arc::new(CliDocPack) as Arc<dyn Pack>)
                     })
                 });

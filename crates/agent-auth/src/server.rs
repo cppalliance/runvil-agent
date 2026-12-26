@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use runvil_client::ErrorCode;
+use runvil_types::{Error, ErrorCode};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -21,8 +21,7 @@ use crate::pkce::{PkceSession, constant_time_str_eq};
 use crate::random;
 use crate::verify::{ProviderModels, VerifyOutcome, discover_models, verify_credential};
 use crate::{
-    CredentialStatus, CredentialStore, CustomDialect, Error, ProviderEntry, StorageKind,
-    find_provider,
+    CredentialStatus, CredentialStore, CustomDialect, ProviderEntry, StorageKind, find_provider,
 };
 
 const UI_HTML: &str = include_str!("ui.html");
@@ -1219,7 +1218,7 @@ mod tests {
                 .iter()
                 .find(|endpoint| endpoint.id() == "openrouter")
                 .and_then(runvil_client::Endpoint::key)
-                .map(runvil_client::SecretString::expose_secret),
+                .map(runvil_types::SecretString::expose_secret),
             Some("sk-or-v1-minted-pkce-secret-9999")
         );
 

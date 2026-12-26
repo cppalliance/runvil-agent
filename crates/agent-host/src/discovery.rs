@@ -6,8 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use runvil::{Error, ErrorCode, ErrorFact};
-use runvil_client::{make_failure_error, with_fact};
+use runvil_types::{Error, ErrorCode, ErrorFact, make_failure_error, with_fact};
 
 /// Deduplicates search directories by canonical filesystem path.
 #[derive(Debug, Default)]
@@ -56,7 +55,7 @@ pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), (PathBuf, io::Error)>
     Ok(())
 }
 
-/// Reads a UTF-8 file into memory, returning a [`runvil::Error`] with
+/// Reads a UTF-8 file into memory, returning a [`runvil_types::Error`] with
 /// model-facing `prose` and [`ErrorFact::Path`] / [`ErrorFact::Reason`].
 pub(crate) fn read_utf8_file(
     path: &Path,

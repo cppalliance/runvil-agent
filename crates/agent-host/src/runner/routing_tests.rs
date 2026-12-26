@@ -131,7 +131,7 @@ fn fresh_runs_require_a_direct_selection_only_when_live() {
         .insert("fast".into(), "unsloth/quick".into());
     let role_only = resolve(&options, None).unwrap();
     let selection = role_only.broker.model_selection();
-    let fast = &selection.role_models[&runvil::model::ModelRole::Fast];
+    let fast = &selection.role_models[&runvil_types::ModelRole::Fast];
     assert_eq!((fast.server(), fast.name()), ("unsloth", "quick"));
 
     options.offline = true;
@@ -145,7 +145,7 @@ fn fresh_runs_require_a_direct_selection_only_when_live() {
 
 #[test]
 fn incompatible_archived_routes_are_never_reinterpreted_as_direct() {
-    let models = (BTreeMap::new(), runvil::model::ModelCatalog::empty());
+    let models = (BTreeMap::new(), runvil_types::ModelCatalog::empty());
     for kind in ["gateway", "unknown", "direct"] {
         let agent = serde_json::json!({
             "version": 1,

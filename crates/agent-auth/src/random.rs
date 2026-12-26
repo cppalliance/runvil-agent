@@ -4,9 +4,7 @@ use std::fmt::Write as _;
 
 use rand::TryRngCore as _;
 use rand::rngs::OsRng;
-use runvil_client::ErrorCode;
-
-use crate::Error;
+use runvil_types::{Error, ErrorCode};
 
 pub(crate) fn fill_random(dest: &mut [u8]) -> Result<(), Error> {
     OsRng

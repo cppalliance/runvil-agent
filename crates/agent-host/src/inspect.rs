@@ -4,12 +4,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use runvil::Timestamp;
 use runvil::harness::{Record, RecordKind, RunId};
 use runvil_journal::{
     Journal, MaterializedFiles, RunInfo, RunStatus, RunUsageReport, SectionSpan, StoredRecord,
     TokenTotals,
 };
+use runvil_types::Timestamp;
 use serde_json::{Map, Value, json};
 
 use crate::diagnostics::{Diagnostic, ExitKind};

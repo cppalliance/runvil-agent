@@ -12,9 +12,8 @@ use runvil::event::Event;
 use runvil::harness::{
     self, PluginSource, Record, RecordKind, RunId, RunMeta, RunRecorder, StopAt, Timer,
 };
-use runvil::{BoxFuture, Error, ErrorFact, Timestamp};
-use runvil_client::with_fact;
 use runvil_journal::RecordObserver;
+use runvil_types::{BoxFuture, Error, ErrorFact, Timestamp, with_fact};
 use serde_json::{Map, Value, json};
 
 use crate::discovery::ensure_parent_dir;
@@ -506,8 +505,9 @@ mod tests {
     use std::fs;
     use std::sync::Arc;
 
-    use runvil::harness::{FindTextPrompt, OfflineBroker};
-    use runvil::{ErrorCode, Harness, Host, RunSetup};
+    use runvil::harness::FindTextPrompt;
+    use runvil::{Harness, Host, RunSetup};
+    use runvil_types::{ErrorCode, OfflineInferenceBroker};
     use tempfile::TempDir;
 
     use super::*;
@@ -541,7 +541,7 @@ mod tests {
         let prompt = host.parse("demo.md").unwrap();
         let setup = RunSetup::new(
             Arc::clone(&recorder) as Arc<dyn RunRecorder>,
-            Arc::new(OfflineBroker),
+            Arc::new(OfflineInferenceBroker),
             Arc::new(TokioTimer),
         );
         let report = Harness::new(host, prompt, setup).run().await.unwrap();
@@ -587,7 +587,7 @@ mod tests {
 
         let setup1 = RunSetup::new(
             Arc::clone(&noop) as Arc<dyn RunRecorder>,
-            Arc::new(OfflineBroker),
+            Arc::new(OfflineInferenceBroker),
             Arc::new(TokioTimer),
         );
         let r1 = Harness::new(Arc::clone(&host), Arc::clone(&prompt), setup1)
@@ -596,7 +596,7 @@ mod tests {
             .unwrap();
         let setup2 = RunSetup::new(
             noop as Arc<dyn RunRecorder>,
-            Arc::new(OfflineBroker),
+            Arc::new(OfflineInferenceBroker),
             Arc::new(TokioTimer),
         );
         let r2 = Harness::new(host, prompt, setup2).run().await.unwrap();
